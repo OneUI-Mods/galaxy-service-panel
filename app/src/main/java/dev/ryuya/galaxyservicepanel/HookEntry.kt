@@ -3,6 +3,7 @@ package dev.ryuya.galaxyservicepanel
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,9 +18,12 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import java.lang.reflect.Modifier
 import java.util.ArrayList
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Consumer
 import kotlin.math.log
 
@@ -30,18 +34,22 @@ class HookEntry : XposedModule() {
     private var host: Context? = null
     private var hostLoader: ClassLoader? = null
     @Volatile private var retired = false
-    private val installed: MutableSet<ClassLoader?>? =
-        Collections.newSetFromMap<ClassLoader?>(WeakHashMap<ClassLoader?, Boolean?>())
+    private val installed = Collections.synchronizedSet(
+        Collections.newSetFromMap(WeakHashMap<ClassLoader, Boolean>()),
+    )
 
     override fun onPackageReady(param: PackageReadyParam) {
-        if (ConfigProvider.TARGET != param.getPackageName() || HookProfile.current() == null) return
-        val loader = param.getClassLoader()
-        if (!installed!!.add(loader)) return
-        val bootstrap =
-            Application::class.java.compatibleDeclaredMethod("attach", Context::class.java)
-        hook(bootstrap).intercept { chain ->
-            val result = chain.proceed()
-            val context = chain.args[0] as Context
+        if (ConfigProvider.TARGET != param.packageName || HookProfile.current() == null) return
+        val loader = param.classLoader
+        if (!installed.add(loader)) return
+
+        val started = AtomicBoolean()
+        val bootstrap = AtomicReference<HookHandle?>()
+        fun start(base: Context) {
+            if (retired || started.get()) return
+            val context = serviceModeContext(base) ?: return
+            if (!started.compareAndSet(false, true)) return
+            bootstrap.getAndSet(null)?.unhook()
             firstUnlock.run(context) {
                 DexSymbols.whenPrepared(context) {
                     if (!retired && installActivity(loader)) {
@@ -50,7 +58,44 @@ class HookEntry : XposedModule() {
                     }
                 }
             }
+        }
+
+        // Service Mode may be loaded into a phone process whose Application is already attached.
+        currentApplication()?.let(::start)
+        if (started.get()) return
+        val attach = Application::class.java.getDeclaredMethod("attach", Context::class.java)
+        val handle = hook(attach).setId("service-panel-bootstrap").intercept { chain ->
+            val result = chain.proceed()
+            (chain.args[0] as? Context)?.let(::start)
             result
+        }
+        bootstrap.set(handle)
+        // Close the race between the first read and registration of the temporary hook.
+        currentApplication()?.let(::start)
+        if (started.get()) bootstrap.getAndSet(null)?.unhook()
+    }
+
+    private fun currentApplication(): Application? =
+        runCatching {
+            Class.forName("android.app.AppGlobals")
+                .getMethod("getInitialApplication")
+                .invoke(null) as? Application
+        }.getOrNull()
+
+    private fun serviceModeContext(base: Context): Context? {
+        val context = when (base.packageName) {
+            ConfigProvider.TARGET -> base
+            "com.android.phone" -> try {
+                base.createPackageContext(ConfigProvider.TARGET, 0)
+            } catch (_: PackageManager.NameNotFoundException) {
+                return null
+            } catch (_: SecurityException) {
+                return null
+            }
+            else -> return null
+        }
+        return context.takeIf {
+            it.packageName == ConfigProvider.TARGET && it.applicationInfo.uid == Process.myUid()
         }
     }
 
@@ -69,7 +114,8 @@ class HookEntry : XposedModule() {
 
     override fun onHotReloaded(param: HotReloadedParam) {
         val state = param.savedInstanceState as? Array<*> ?: return
-        val context = state.getOrNull(0) as? Context ?: return
+        val base = state.getOrNull(0) as? Context ?: return
+        val context = serviceModeContext(base) ?: return
         val loader = state.getOrNull(1) as? ClassLoader ?: return
         if (state.getOrNull(2) != param.processName) return
         val oldHooks = param.oldHookHandles
@@ -90,8 +136,18 @@ class HookEntry : XposedModule() {
         try {
             val activity =
                 DexSymbols.findClass(ConfigProvider.TARGET + ".ServiceModeApp", false, loader)
+            check(Activity::class.java.isAssignableFrom(activity) && activity.classLoader === loader)
+            fun lifecycle(name: String, vararg parameters: Class<*>) =
+                activity.compatibleDeclaredMethod(name, *parameters).also {
+                    check(!Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE)
+                }
+
+            val create = lifecycle("onCreate", Bundle::class.java)
+            val resume = lifecycle("onResume")
+            val pause = lifecycle("onPause")
+            val destroy = lifecycle("onDestroy")
             handles.add(
-                hook(activity.compatibleDeclaredMethod("onCreate", Bundle::class.java))
+                hook(create)
                     .setId("service-panel-create")
                     .intercept(
                         Hooker { chain: Chain? ->
@@ -102,7 +158,7 @@ class HookEntry : XposedModule() {
                     ),
             )
             handles.add(
-                hook(activity.compatibleDeclaredMethod("onResume"))
+                hook(resume)
                     .setId("service-panel-resume")
                     .intercept(
                         Hooker { chain: Chain? ->
@@ -113,7 +169,7 @@ class HookEntry : XposedModule() {
                     ),
             )
             handles.add(
-                hook(activity.compatibleDeclaredMethod("onPause"))
+                hook(pause)
                     .setId("service-panel-pause")
                     .intercept(
                         Hooker { chain: Chain? ->
@@ -124,7 +180,7 @@ class HookEntry : XposedModule() {
                     ),
             )
             handles.add(
-                hook(activity.compatibleDeclaredMethod("onDestroy"))
+                hook(destroy)
                     .setId("service-panel-destroy")
                     .intercept(
                         Hooker { chain: Chain? ->
