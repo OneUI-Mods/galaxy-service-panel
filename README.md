@@ -18,7 +18,7 @@ Samsungの電話キーパッドから `*#0011#` で開くService Modeを、読�
 
 ## 対応環境
 
-Galaxy S26 Ultra（SM-S948Q）、Android 17 / One UI 9の対応するService Modeが対象です。API 102対応Vectorが必要です。Android 16用の互換プロファイルは準備していますが、この版での実機確認は未実施です。未対応の画面では純正表示を維持します。
+Android 15〜17のGalaxyで、Service Modeの画面と必要なクラス・メソッドが一致する場合に利用できます。API 102対応Vectorが必要です。実機動作はGalaxy S26 UltraのAndroid 17で確認しました。未対応の画面では純正表示を維持します。
 
 ## 導入・使い方
 

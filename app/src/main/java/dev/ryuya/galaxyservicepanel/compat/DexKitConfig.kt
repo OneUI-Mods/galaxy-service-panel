@@ -6,7 +6,7 @@ internal object DexKitConfig {
     val MODULE_VERSION
         get() = dev.ryuya.galaxyservicepanel.BuildConfig.VERSION_CODE
 
-    const val PROFILE_HASH = "49e2df9461658daa9ada5987b286d90b321f0bbc72cf30ee9a29e69a5d65f79f"
+    const val PROFILE_HASH = "47ef295f60b3a7b7ebb039a8bf49ddec47deab4a37df8d82c5080a7dfe2a110f"
     val FEATURE_PREFIXES = setOf<String>()
     val TARGETS = setOf("com.sec.android.RilServiceModeApp")
     val HOSTS = setOf("com.sec.android.RilServiceModeApp")
@@ -15,9 +15,10 @@ internal object DexKitConfig {
             "com.sec.android.RilServiceModeApp" to
                 listOf("com.sec.android.RilServiceModeApp.ServiceModeApp")
         )
-    val KNOWN_VERSIONS = mapOf("com.sec.android.RilServiceModeApp" to setOf(37L))
+    val KNOWN_VERSIONS = mapOf("com.sec.android.RilServiceModeApp" to setOf(35L, 37L))
     val PROFILE_PACKAGES =
         mapOf(
+            35 to setOf("com.sec.android.RilServiceModeApp"),
             36 to setOf("com.sec.android.RilServiceModeApp"),
             37 to setOf("com.sec.android.RilServiceModeApp"),
         )

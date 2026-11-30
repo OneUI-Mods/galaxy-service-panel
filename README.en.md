@@ -18,7 +18,7 @@ Hook initialization that needs settings or cached discovery results waits for th
 
 ## Requirements
 
-Targets a compatible Service Mode on Galaxy S26 Ultra (SM-S948Q), Android 17 / One UI 9, with Vector API 102. An Android 16 compatibility profile is prepared but has not been physically validated in this version. Unsupported screens retain their stock presentation.
+Works with Vector API 102 on Galaxy devices running Android 15 through 17 when the Service Mode screen, classes, and methods match. Physical-device validation covers Android 17 on Galaxy S26 Ultra. Unsupported screens retain their stock presentation.
 
 ## Installation and use
 

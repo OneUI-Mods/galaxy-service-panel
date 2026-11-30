@@ -8,7 +8,7 @@ Android 17 / One UI 9のModemServiceModeで、ServiceModeAppは `com.android.pho
 
 - API 102のonPackageReadyを対象パッケージで判定します。共有電話プロセスの最初のパッケージとは限らないため、isFirstPackageだけでは絞りません。
 - 対象ActivityのonCreate/onResume/onPause/onDestroyだけを登録します。Activity全体や電話・モデムメソッドをフックしません。
-- Android 16/17のプロファイルは別に保持し、ListViewとArrayAdapterの構造が一致する場合だけ整形します。0011以外は触りません。
+- Android 15〜17のプロファイルは別に保持し、ListViewとArrayAdapterの構造が一致する場合だけ整形します。0011以外は触りません。
 - 純正アダプタと行リスナーを保持し、DataSetObserverで表示を追従します。clear/addAll/notifyを次のメインループへ集約し、空の中間通知で画面を消しません。定期ポーリングなし。
 - 空行を除いた表示にも元の行番号と原文を保存します。選択直前に純正の現在の行と一致を確認し、純正ListViewへ元番号を渡します。行が変化した場合は押下を実行せず再表示します。
 - 複数値の分割は認識済みラベルに限定し、未知の形式は単一値または原文へフォールバックします。値や単位を推測・変換しません。

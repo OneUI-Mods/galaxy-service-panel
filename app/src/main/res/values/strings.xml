@@ -53,7 +53,7 @@
   <string name="guard_reset">Clear protection and enable</string>
   <string name="about_body">Formats the Service Mode screen without changing modem settings, refresh intervals or the original menu actions. Diagnostic values stay on the device and are not saved by this app.</string>
   <string name="compatibility">Compatibility</string>
-  <string name="compatibility_body">Android 17 / One UI 9 and Vector API 102. Android 16 has a separate compatibility check and still requires on-device verification. Other Service Mode versions may keep their original layout.</string>
+  <string name="compatibility_body">Android 15–17 and Vector API 102. Supported Service Mode builds are checked individually. Device verification covers Galaxy S26 Ultra on Android 17.</string>
   <string name="not_installed">Samsung Phone is not available.</string>
   <string name="preview_title">Service Mode</string>
   <string name="sim_info">SIM %1$s information</string>

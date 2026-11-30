@@ -53,7 +53,7 @@
   <string name="guard_reset">保護を解除して有効にする</string>
   <string name="about_body">モデム設定や更新間隔、純正メニューの動作を変えずにService Modeの表示を整えます。診断値は端末内だけで扱い、このアプリでは保存しません。</string>
   <string name="compatibility">対応環境</string>
-  <string name="compatibility_body">Android 17 / One UI 9、Vector API 102向け。Android 16は互換判定を分けていますが実機検証は未実施です。構造が異なる版では純正表示を維持します。</string>
+  <string name="compatibility_body">Android 15〜17、Vector API 102向け。Service Modeの版ごとに互換性を確認します。実機検証はAndroid 17のGalaxy S26 Ultraで行いました。</string>
   <string name="not_installed">Samsungの電話アプリを開けませんでした。</string>
   <string name="preview_title">Service Mode</string>
   <string name="sim_info">SIM %1$sの情報</string>
