@@ -33,6 +33,7 @@ class HookEntry : XposedModule() {
     private val main = Handler(Looper.getMainLooper())
     private var host: Context? = null
     private var hostLoader: ClassLoader? = null
+    private var reconnectState: Array<*>? = null
     @Volatile private var retired = false
     private val installed = Collections.synchronizedSet(
         Collections.newSetFromMap(WeakHashMap<ClassLoader, Boolean>()),
@@ -101,8 +102,17 @@ class HookEntry : XposedModule() {
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {
         return MainThreadReload.run(main) handOff@{
-            val context = host ?: return@handOff false
-            val loader = hostLoader ?: return@handOff false
+            val context = host
+            val loader = hostLoader
+            if (context == null || loader == null) {
+                val pending = reconnectState ?: return@handOff false
+                param.setSavedInstanceState(pending)
+                reconnectState = null
+                retired = true
+                main.removeCallbacksAndMessages(null)
+                DexSymbols.detachObserver()
+                return@handOff true
+            }
             if (!PanelController.canRetire()) return@handOff false
             param.setSavedInstanceState(arrayOf(context, loader, Application.getProcessName()))
             retired = true
@@ -118,17 +128,19 @@ class HookEntry : XposedModule() {
         val context = serviceModeContext(base) ?: return
         val loader = state.getOrNull(1) as? ClassLoader ?: return
         if (state.getOrNull(2) != param.processName) return
-        val oldHooks = param.oldHookHandles
-        main.post {
-            DexSymbols.whenPrepared(context) {
-                if (!installActivity(loader)) return@whenPrepared
+        check(MainThreadReload.run(main) {
+            reconnectState = state
+            param.oldHookHandles.forEach { it.unhook() }
+            DexSymbols.whenPrepared(context, requireProof = true) {
+                if (reconnectState !== state || !installActivity(loader)) return@whenPrepared
                 host = context
                 hostLoader = loader
-                oldHooks.forEach { it.unhook() }
+                reconnectState = null
                 log(4, "GalaxyServicePanel", "ONEUI_MODS_HOT_RELOAD package=${BuildConfig.APPLICATION_ID} " +
                     "version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
             }
-        }
+            true
+        }) { "Service Mode main thread was unavailable" }
     }
 
     private fun installActivity(loader: ClassLoader): Boolean {
