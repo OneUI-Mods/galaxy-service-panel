@@ -23,7 +23,7 @@ def run(*args, capture=False):
 def validate(apk, tools):
     badging = run(tools / "aapt2", "dump", "badging", apk, capture=True).stdout
     if (
-        "name='dev.ryuya.galaxyservicepanel'" not in badging
+        "name='net.ryuya_dev.galaxyservicepanel'" not in badging
         or "targetSdkVersion:'37'" not in badging
     ):
         raise RuntimeError("Unexpected package or SDK")
@@ -33,7 +33,7 @@ def validate(apk, tools):
         tools / "aapt2", "dump", "xmltree", apk, "--file", "AndroidManifest.xml", capture=True
     ).stdout
     if ("io.github.libxposed.service.XposedProvider" not in manifest
-            or "dev.ryuya.galaxyservicepanel.XposedService" not in manifest):
+            or "net.ryuya_dev.galaxyservicepanel.XposedService" not in manifest):
         raise RuntimeError("Missing official API 102 app-side Binder provider")
 
     if any(
@@ -49,7 +49,7 @@ def validate(apk, tools):
             raise RuntimeError("Expected API 102 module")
         if (
             archive.read(prefix + "java_init.list").decode().strip()
-            != "dev.ryuya.galaxyservicepanel.HookEntry"
+            != "net.ryuya_dev.galaxyservicepanel.HookEntry"
         ):
             raise RuntimeError("Unexpected module entry")
         if (
