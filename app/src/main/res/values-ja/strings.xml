@@ -22,7 +22,7 @@
   <string name="status_title">モジュールの状態</string>
   <string name="status_pending">Service Modeの起動待ち</string>
   <string name="status_active">整形表示が動作中</string>
-  <string name="status_disabled">純正の表示</string>
+  <string name="status_disabled">整形はOFF · 純正の表示</string>
   <string name="status_guard">エラーを検出したため整形を停止しました</string>
   <string name="status_unsupported">このService Modeの構造には未対応です</string>
   <string name="status_updated">最終確認: %1$s</string>

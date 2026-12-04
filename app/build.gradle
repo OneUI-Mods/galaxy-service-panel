@@ -11,8 +11,8 @@ android {
         applicationId 'net.ryuya_dev.galaxyservicepanel'
         minSdk 35
         targetSdk 37
-        versionCode 13
-        versionName '0.2.9'
+        versionCode 14
+        versionName '0.2.10'
     }
     buildFeatures {
         buildConfig true

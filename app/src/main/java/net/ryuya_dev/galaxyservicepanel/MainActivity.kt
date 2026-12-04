@@ -146,6 +146,10 @@ class MainActivity : AppCompatActivity() {
         state.addView(text(getString(R.string.status_title), true))
         status = text("", false)
         status!!.setPadding(0, dp(8), 0, dp(4))
+        status!!.setTextAppearance(
+            com.google.android.material.R.style.TextAppearance_Material3_BodyLarge,
+        )
+        status!!.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE)
         state.addView(status)
         val refresh = button(getString(R.string.settings_refresh))
         refresh.setOnClickListener(
@@ -381,6 +385,9 @@ class MainActivity : AppCompatActivity() {
             )
         result.setText(label)
         result.setMinHeight(dp(48))
+        val spacing = android.widget.LinearLayout.LayoutParams(-1, -2)
+        spacing.topMargin = dp(8)
+        result.setLayoutParams(spacing)
         return result
     }
 
@@ -392,6 +399,10 @@ class MainActivity : AppCompatActivity() {
             else com.google.android.material.R.style.TextAppearance_Material3_BodyMedium,
         )
         result.setLineSpacing(dp(3).toFloat(), 1f)
+        if (heading) {
+            ViewCompat.setAccessibilityHeading(result, true)
+            result.setPadding(0, 0, 0, dp(4))
+        }
         return result
     }
 

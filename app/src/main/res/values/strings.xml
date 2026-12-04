@@ -22,11 +22,11 @@
   <string name="status_title">Module status</string>
   <string name="status_pending">Waiting for Service Mode</string>
   <string name="status_active">Formatting is active</string>
-  <string name="status_disabled">Original layout</string>
+  <string name="status_disabled">Formatting is off · original layout</string>
   <string name="status_guard">Formatting stopped after an error</string>
   <string name="status_unsupported">This Service Mode layout is not supported</string>
   <string name="status_updated">Last checked: %1$s</string>
-  <string name="setup_title">Set up</string>
+  <string name="setup_title">Setup</string>
   <string name="setup_body">Enable this module in Vector and select Service mode RIL. Then open *#0011# in the Samsung Phone keypad. The first activation requires the phone process to load the module.</string>
   <string name="open_phone">Open Phone keypad</string>
   <string name="dial_code">Service Mode code</string>
