@@ -336,7 +336,22 @@ class MainActivity : AppCompatActivity() {
         scroll.setFillViewport(true)
         val body = vertical()
         body.setPadding(dp(20), dp(16), dp(20), dp(24))
-        scroll.addView(body)
+        scroll.addView(
+            body,
+            android.widget.FrameLayout.LayoutParams(
+                -1, -2, android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL,
+            ),
+        )
+        val maximumWidth = dp(640)
+        scroll.addOnLayoutChangeListener { view, left, _, right, _, _, _, _, _ ->
+            val available = right - left - view.paddingLeft - view.paddingRight
+            val width = if (available > maximumWidth) maximumWidth else -1
+            val params = body.layoutParams
+            if (params.width != width) {
+                params.width = width
+                body.requestLayout()
+            }
+        }
         addPage(title, scroll)
         return body
     }
@@ -401,7 +416,7 @@ class MainActivity : AppCompatActivity() {
         result.setLineSpacing(dp(3).toFloat(), 1f)
         if (heading) {
             ViewCompat.setAccessibilityHeading(result, true)
-            result.setPadding(0, 0, 0, dp(4))
+            result.setPadding(0, 0, 0, dp(8))
         }
         return result
     }
