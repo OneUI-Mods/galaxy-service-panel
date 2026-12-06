@@ -30,6 +30,9 @@ import kotlin.math.log
 /* Hooks only the Service Mode Activity; no system-wide Activity or telephony method hooks. */
 class HookEntry : XposedModule() {
     private val firstUnlock = FirstUnlockGate()
+    private companion object {
+        const val IDLE_STATE = "IDLE"
+    }
     private val main = Handler(Looper.getMainLooper())
     private var host: Context? = null
     private var hostLoader: ClassLoader? = null
@@ -105,9 +108,14 @@ class HookEntry : XposedModule() {
             val context = host
             val loader = hostLoader
             if (context == null || loader == null) {
-                val pending = reconnectState ?: return@handOff false
-                param.setSavedInstanceState(pending)
-                reconnectState = null
+                val pending = reconnectState
+                if (pending != null) {
+                    param.setSavedInstanceState(pending)
+                    reconnectState = null
+                } else {
+                    // com.android.phone等の待機中プロセス（ServiceMode未起動）でも安全に世代交代し、拒否連発によるDEXリークを防ぐ。
+                    param.setSavedInstanceState(arrayOf(IDLE_STATE))
+                }
                 retired = true
                 main.removeCallbacksAndMessages(null)
                 DexSymbols.detachObserver()
@@ -124,6 +132,10 @@ class HookEntry : XposedModule() {
 
     override fun onHotReloaded(param: HotReloadedParam) {
         val state = param.savedInstanceState as? Array<*> ?: return
+        if (state.firstOrNull() == IDLE_STATE) {
+            param.oldHookHandles.forEach { it.unhook() }
+            return
+        }
         val base = state.getOrNull(0) as? Context ?: return
         val context = serviceModeContext(base) ?: return
         val loader = state.getOrNull(1) as? ClassLoader ?: return
