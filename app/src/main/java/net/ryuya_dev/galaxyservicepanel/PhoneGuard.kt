@@ -31,8 +31,22 @@ class PhoneGuard(context: Context) {
 
     fun arm(nonce: Long): Boolean {
         val now = System.currentTimeMillis()
-        if (saved.getLong("nonce", 0) != nonce)
-            saved.edit().clear().putLong("nonce", nonce).commit()
+        val savedModuleVersion = saved.getInt("module_version", 0)
+        val savedHostVersion = saved.getLong("host_version", 0L)
+        val currentHostVersion = runCatching {
+            context.packageManager.getPackageInfo(ConfigProvider.TARGET, 0).longVersionCode
+        }.getOrDefault(0L)
+        val versionChanged =
+            savedModuleVersion != BuildConfig.VERSION_CODE ||
+                (savedHostVersion > 0L && currentHostVersion > 0L && savedHostVersion != currentHostVersion)
+        if (saved.getLong("nonce", 0) != nonce || versionChanged)
+            saved
+                .edit()
+                .clear()
+                .putLong("nonce", nonce)
+                .putInt("module_version", BuildConfig.VERSION_CODE)
+                .putLong("host_version", currentHostVersion)
+                .commit()
         val previousPid = saved.getInt("pid", -1)
         var times: MutableList<Long?> = ArrayList()
         for (item in
@@ -73,6 +87,8 @@ class PhoneGuard(context: Context) {
                             exit.getTimestamp(),
                             reason,
                             exit.getStatus(),
+                            exit.getImportance(),
+                            exit.getDescription(),
                         )
                     times =
                         CrashWindow.record(

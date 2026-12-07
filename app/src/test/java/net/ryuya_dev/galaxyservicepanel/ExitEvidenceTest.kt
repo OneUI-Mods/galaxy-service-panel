@@ -47,4 +47,41 @@ class ExitEvidenceTest {
                 .countable(42, 1000, 3000)
         )
     }
+
+    @Test
+    fun backgroundAnrIsExcludedWhileForegroundAnrCounts() {
+        assertFalse(
+            ExitEvidence(
+                42,
+                "com.android.phone",
+                2000,
+                ExitEvidence.Reason.ANR,
+                0,
+                125,
+                "bg anr: Broadcast of Intent",
+            ).countable(42, 1000, 3000)
+        )
+        assertFalse(
+            ExitEvidence(
+                42,
+                "com.android.phone",
+                2000,
+                ExitEvidence.Reason.ANR,
+                0,
+                230,
+                "Broadcast of Intent",
+            ).countable(42, 1000, 3000)
+        )
+        assertTrue(
+            ExitEvidence(
+                42,
+                "com.android.phone",
+                2000,
+                ExitEvidence.Reason.ANR,
+                0,
+                100,
+                "Input dispatching timed out",
+            ).countable(42, 1000, 3000)
+        )
+    }
 }
