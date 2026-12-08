@@ -12,7 +12,7 @@ Hook initialization that needs settings or cached discovery results waits for th
 
 - Separate SIM/connectivity, LTE, and NR sections with organized diagnostic values.
 - Adapt presentation to screen width and font size.
-- Inspect and copy original strings from the **Original** tab or by long-pressing.
+- Inspect and copy original strings from the **Original text** tab or by long-pressing.
 - Preserve stock menus and diagnostic-value updates.
 - Display enable/disable control, font size, light/dark themes, and Japanese/English UI.
 
@@ -24,10 +24,10 @@ Works with Vector API 102 on Galaxy devices running Android 15 through 17 when t
 
 1. Install the signed release APK from [Releases](https://github.com/OneUI-Mods/galaxy-service-panel/releases).
 2. Enable the module and **Service mode RIL** in Vector.
-3. Load it into the target process after installation or updates. Service Mode shares a process with phone functionality, so reload only when a brief interruption to calls/connectivity is acceptable.
+3. Load it into the target process after installation or updates. While idle before Service Mode is opened, Vector hot-reload is cleanly supported. Because Service Mode shares a process with phone functionality, only restart the process when a brief interruption to calls and connectivity is acceptable.
 4. Enter `*#0011#` in the phone keypad.
 
-Use **Display** for enablement and font size, **Preview** for samples, and **About** for status. Errors or protection stops return to the stock display.
+Use **Display** for enablement and font size, **Preview** for samples, and **About** for status. Errors or crash protection return to the stock display. Crash protection excludes background ANRs unrelated to the visible Service Mode UI and automatically resets when the module or target app version changes.
 
 ## Limitations
 
