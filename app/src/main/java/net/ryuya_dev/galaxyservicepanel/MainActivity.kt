@@ -244,13 +244,7 @@ class MainActivity : AppCompatActivity() {
         reset.setId(R.id.guard_reset)
         reset.setOnClickListener(
             android.view.View.OnClickListener { v: View? ->
-                ConfigProvider.settings(this)!!.edit()
-                    .putBoolean("blocked", false)
-                    .putBoolean("enabled", true)
-                    .putLong("nonce", System.currentTimeMillis())
-                    .putString("state", "waiting")
-                    .apply()
-                ConfigProvider.changed(this)
+                ConfigProvider.resetGuard(this)
                 enabled!!.setChecked(true)
                 refreshStatus()
             },
@@ -283,6 +277,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshStatus() {
         if (status == null) return
+        ConfigProvider.reconcileBlockedState(this)
         val prefs = ConfigProvider.settings(this)
         val blocked = prefs!!.getBoolean("blocked", false)
         enabled!!.setEnabled(!blocked)

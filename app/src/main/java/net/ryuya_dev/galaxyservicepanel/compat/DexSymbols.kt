@@ -1,6 +1,5 @@
 package net.ryuya_dev.galaxyservicepanel.compat
 
-import net.ryuya_dev.galaxyservicepanel.BuildConfig
 import android.content.Context
 import android.database.ContentObserver
 import android.net.Uri
@@ -11,8 +10,13 @@ import java.lang.reflect.Field
 import java.lang.reflect.Member
 import java.lang.reflect.Method
 import java.util.WeakHashMap
+import net.ryuya_dev.galaxyservicepanel.BackgroundExecutors
+import net.ryuya_dev.galaxyservicepanel.BuildConfig
 
-/** Reflection uses cached, APK-scoped proof. No DexKit bridge or Binder call in a hook callback. */
+/**
+ * APK 単位で検証済みのシンボルキャッシュを使ってリフレクションを解決する。
+ * フックコールバック内では DexKit ブリッジ生成や Binder 呼び出しを一切行わない。
+ */
 object DexSymbols {
     private data class Group(
         val paths: List<String>,
@@ -57,15 +61,22 @@ object DexSymbols {
     @Volatile private var reviewedHost = false
     private val waiting = mutableListOf<() -> Unit>()
     private var pendingObserver: Pair<Context, ContentObserver>? = null
+    private val binderWorker =
+        BackgroundExecutors.serial("DexKitSymbols", daemon = true, idleMillis = 10_000L)
 
+    /** 登録済みの監視オブザーバを解除し、待機コールバックを破棄する。 */
     fun detachObserver() {
-        pendingObserver?.let { (context, observer) ->
-            pendingObserver = null
+        val pair =
+            synchronized(waiting) {
+                waiting.clear()
+                pendingObserver.also { pendingObserver = null }
+            }
+        pair?.let { (context, observer) ->
             runCatching { context.contentResolver.unregisterContentObserver(observer) }
         }
     }
 
-    /** Unknown host versions wait for proof without blocking the application's main thread. */
+    /** 未知のホストバージョンではメインスレッドをブロックせずに検証完了を待機する。 */
     fun whenPrepared(context: Context, requireProof: Boolean = false, action: () -> Unit) {
         configure(context)
         if (context.packageName !in DexKitConfig.HOSTS) {
@@ -82,7 +93,7 @@ object DexSymbols {
     }
 
     /**
-     * Used to lift an exact application-version gate only if its complete recorded contract holds.
+     * 記録済み契約がすべて成立した場合にのみ、完全一致バージョンゲートを解除する。
      */
     fun provenTarget(loader: ClassLoader?): Boolean {
         if (!prepared) return false
@@ -92,41 +103,58 @@ object DexSymbols {
 
     private val owners = WeakHashMap<ClassLoader, Pair<Long, Group?>>()
 
+    /**
+     * ホストまたはモジュールプロセスでシンボルキャッシュを初期化する。
+     * プロバイダへの初回読込および変更通知時の読込は専用バックグラウンドスレッドへ逃がし、
+     * `com.android.phone` メインスレッドをブロックしない。
+     */
     fun configure(context: Context) {
         if (
-            configured ||
-                (context.packageName != DexKitConfig.MODULE_ID &&
-                    context.packageName !in DexKitConfig.HOSTS)
+            context.packageName != DexKitConfig.MODULE_ID &&
+                context.packageName !in DexKitConfig.HOSTS
         )
             return
-        configured = true
-        DexRuntimeCache.configure(context)
-        // Known reviewed versions can retain their original guarded startup while preparing.
-        // An unknown version is blocked until its semantic result is available.
+        synchronized(waiting) {
+            if (configured) return
+            configured = true
+        }
+        val appContext = context.applicationContext ?: context
+        DexRuntimeCache.configure(appContext)
+        // 検証済みバージョンは従来の起動経路を維持しつつ準備し、未知バージョンは証明完了まで待機させる。
         val initial = mutableListOf<Group>()
         for ((pkg, versions) in DexKitConfig.KNOWN_VERSIONS) {
             try {
-                val info = context.packageManager.getApplicationInfo(pkg, 0)
-                val version = context.packageManager.getPackageInfo(pkg, 0).longVersionCode
-                if (pkg == context.packageName && version in versions) reviewedHost = true
+                val info = appContext.packageManager.getApplicationInfo(pkg, 0)
+                val version = appContext.packageManager.getPackageInfo(pkg, 0).longVersionCode
+                if (pkg == appContext.packageName && version in versions) reviewedHost = true
                 val bindings =
                     if (version in versions) emptyMap()
                     else DexKitConfig.CLASSES_BY_TARGET[pkg].orEmpty().associate { "C:$it" to null }
                 initial += Group(listOf(info.sourceDir) + info.splitSourceDirs.orEmpty(), bindings)
             } catch (_: Exception) {
-                /* Optional package not installed. */
+                /* 任意の対象パッケージが未インストールの場合は無視する。 */
             }
         }
         snapshot = Snapshot(snapshot.epoch + 1, initial)
         val uri = Uri.parse("content://${DexKitConfig.MODULE_ID}.dexkit/ready")
+        val main = Handler(Looper.getMainLooper())
+
         fun read(): Boolean =
             try {
                 val result =
-                    context.contentResolver.call(uri, "bindings", context.packageName, null)
-                if (result?.getInt("moduleVersion") != BuildConfig.VERSION_CODE ||
-                    !result.getBoolean("ready")
-                ) false
-                else {
+                    DexRuntimeCache.callUnstable(
+                        appContext,
+                        uri,
+                        "bindings",
+                        appContext.packageName,
+                        null,
+                    )
+                if (
+                    result?.getInt("moduleVersion") != BuildConfig.VERSION_CODE ||
+                        !result.getBoolean("ready")
+                ) {
+                    false
+                } else {
                     val bytes = result.getByteArray("snapshot") ?: return false
                     val raw = GenerationStore.decode(bytes).bindings
                     val packages = raw.keys.map { it.substringBefore('|') }.distinct()
@@ -151,22 +179,27 @@ object DexSymbols {
                             prepared = true
                             waiting.toList().also { waiting.clear() }
                         }
-                    val main = Handler(Looper.getMainLooper())
                     actions.forEach { main.post(it) }
                     true
                 }
             } catch (_: Exception) {
                 false
             }
-        if (!read()) {
-            val observer =
-                object : ContentObserver(Handler(Looper.getMainLooper())) {
-                    override fun onChange(selfChange: Boolean) {
-                        if (pendingObserver?.second === this && read()) detachObserver()
+
+        val observer =
+            object : ContentObserver(main) {
+                override fun onChange(selfChange: Boolean) {
+                    val active = synchronized(waiting) { pendingObserver?.second === this }
+                    if (!active) return
+                    binderWorker.execute {
+                        val stillActive = synchronized(waiting) { pendingObserver?.second === this }
+                        if (stillActive && read()) detachObserver()
                     }
                 }
-            pendingObserver = context to observer
-            context.contentResolver.registerContentObserver(uri, false, observer)
+            }
+        synchronized(waiting) { pendingObserver = appContext to observer }
+        runCatching { appContext.contentResolver.registerContentObserver(uri, false, observer) }
+        binderWorker.execute {
             if (read()) detachObserver()
         }
     }
@@ -184,7 +217,7 @@ object DexSymbols {
         }
         val text = loader.toString()
         val matches = current.groups.filter { it.paths.any { path -> text.contains(path) } }
-        // Never use a similarly named class from another plugin or an ambiguous loader.
+        // 他プラグインの同名クラスや曖昧な ClassLoader には絶対にフォールバックしない。
         val found =
             if (matches.size > 1) Group(emptyList(), emptyMap(), true) else matches.singleOrNull()
         synchronized(owners) { owners[loader] = current.epoch to found }
@@ -221,8 +254,7 @@ object DexSymbols {
                     source.bindings[key]
                         ?: throw ClassNotFoundException("Unproven updated class: $name")
                 val resolved = Class.forName(actual, false, loader)
-                // A renamed plugin class can collide with a parent-loader class from another APK.
-                // Identity mappings retain Java's normal delegation for shared dependencies.
+                // リネーム後のプラグインクラスが親ローダーの別 APK クラスと衝突するのを防ぐ。
                 if (actual != name && group(resolved.classLoader) !== source) {
                     throw ClassNotFoundException("Updated class belongs to another APK: $name")
                 }
@@ -332,7 +364,7 @@ object DexSymbols {
         return owner.getField(name)
     }
 
-    /** Retain the caller's original overload/boxing resolver after translating a proved name. */
+    /** 検証済みメソッド名に変換した上で、呼び出し元のオーバーロード解決ロジックを維持する。 */
     fun invocationName(owner: Class<*>, name: String, parameterCount: Int): String {
         var current: Class<*>? = owner
         while (current != null) {

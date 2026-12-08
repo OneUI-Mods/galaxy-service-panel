@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import net.ryuya_dev.galaxyservicepanel.compat.DexRuntimeCache
 import net.ryuya_dev.galaxyservicepanel.compat.DexSymbols
 import net.ryuya_dev.galaxyservicepanel.compat.compatibleDeclaredMethod
 import net.ryuya_dev.galaxyservicepanel.startup.FirstUnlockGate
@@ -17,6 +18,7 @@ import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
+import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.reflect.Modifier
 import java.util.ArrayList
@@ -41,6 +43,10 @@ class HookEntry : XposedModule() {
     private val installed = Collections.synchronizedSet(
         Collections.newSetFromMap(WeakHashMap<ClassLoader, Boolean>()),
     )
+
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        DexRuntimeCache.configureModule(moduleApplicationInfo)
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (ConfigProvider.TARGET != param.packageName || HookProfile.current() == null) return
@@ -131,6 +137,7 @@ class HookEntry : XposedModule() {
     }
 
     override fun onHotReloaded(param: HotReloadedParam) {
+        DexRuntimeCache.configureModule(moduleApplicationInfo)
         val state = param.savedInstanceState as? Array<*> ?: return
         if (state.firstOrNull() == IDLE_STATE) {
             param.oldHookHandles.forEach { it.unhook() }
