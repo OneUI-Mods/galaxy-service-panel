@@ -180,6 +180,7 @@ class MainActivity : AppCompatActivity() {
         )
         looks.addView(slider, android.widget.LinearLayout.LayoutParams(-1, -2))
         looks.addView(text(getString(R.string.appearance_note), false))
+        addMaterialYouCard(page)
         val setup = card(page, false)
         setup.addView(text(getString(R.string.setup_title), true))
         val body = text(getString(R.string.setup_body), false)
