@@ -1,52 +1,73 @@
 # Galaxy Service Panel
 
-[日本語](README.md) · English
+[日本語](README.md) · [English](README.en.md)
 
-A Vector module that makes Samsung Service Mode, opened with `*#0011#` in the phone keypad, easier to read.
-
-## First unlock after boot
-
-Hook initialization that needs settings or cached discovery results waits for the first user unlock after boot. A later ordinary screen lock does not repeat initialization. Existing screen-off power-saving and security behavior is preserved. Unlock delivery is event-driven, with no polling or new resident service.
-
-## Features
-
-- Separate SIM/connectivity, LTE, and NR sections with organized diagnostic values.
-- Adapt presentation to screen width and font size.
-- Inspect and copy original strings from the **Original text** tab or by long-pressing.
-- Preserve stock menus and diagnostic-value updates.
-- Display enable/disable control, font size, light/dark themes, and Japanese/English UI.
+Galaxy Service Panel is a Vector module that makes Samsung Service Mode easier to read. To open Service Mode, enter `*#0011#` on the Samsung Phone keypad.
 
 ## Requirements
 
-Works with Vector API 102 on Galaxy devices running Android 15 through 17 when the Service Mode screen, classes, and methods match. Physical-device validation covers Android 17 on Galaxy S26 Ultra. Unsupported screens retain their stock presentation.
+- A Galaxy device running Android 15–17 (`arm64-v8a`, `minSdk = 35`, `targetSdk = 37`)
+- Vector with support for libxposed API 102
+
+Tested on a Galaxy S26 Ultra running Android 17. The module applies formatting only when the Service Mode layout and required classes and methods match. Unsupported screens keep the stock layout.
 
 ## Installation and use
 
-1. Install the signed release APK from [Releases](https://github.com/OneUI-Mods/galaxy-service-panel/releases).
-2. Enable the module and **Service mode RIL** in Vector.
-3. Load it into the target process after installation or updates. While idle before Service Mode is opened, Vector hot-reload is cleanly supported. Because Service Mode shares a process with phone functionality, only restart the process when a brief interruption to calls and connectivity is acceptable.
-4. Enter `*#0011#` in the phone keypad.
+1. Install the signed release APK from [OneUI Mods Manager](https://github.com/OneUI-Mods/OneUIModsManager) or [Releases](https://github.com/OneUI-Mods/galaxy-service-panel/releases).
+2. In Vector, enable Galaxy Service Panel and select **Service mode RIL** as its target.
+3. Load the module into the phone process after installation and after each update. Vector also supports hot reload while the module is idle and Service Mode is closed.
+4. Enter `*#0011#` on the Samsung Phone keypad.
 
-Use **Display** for enablement and font size, **Preview** for samples, and **About** for status. Errors or crash protection return to the stock display. Crash protection excludes background ANRs unrelated to the visible Service Mode UI and automatically resets when the module or target app version changes.
+Service Mode shares a process with phone functions. If you need to reload the process, do so when a brief interruption to calls or connectivity is acceptable.
 
-## Limitations
+## Service Mode display
 
-Only presentation is reorganized. Modem settings, frequencies, SIM settings, and update intervals are unchanged. Diagnostic values are neither saved nor transmitted; copying occurs only on explicit user action. The app never automatically restarts the phone process or device.
+- Diagnostic values are grouped into SIM and connection, LTE (4G), and NR (5G). Labels and values wrap to fit the screen width and text size.
+- The **Original text** tab shows the original line numbers and text. Long-press a row and select **Copy** to copy its original text.
+- Stock menu actions and live diagnostic updates continue to work.
 
-## Development and licenses
+### String compatibility
 
-Build instructions, architecture, and verification are in the [developer guide (Japanese)](docs/development.md). Report problems through [Issues](https://github.com/OneUI-Mods/galaxy-service-panel/issues), including device, OS and target-app versions, and reproduction steps.
+The module preserves non-breaking spaces and similar characters so that rows stay visible and text remains intact.
 
-See [LICENSE](LICENSE) for the app's license and the in-app or bundled notices for dependencies. This is not an official Samsung app.
+## Appearance and settings
 
-[OneUI Mods app catalog](https://github.com/OneUI-Mods)
+Galaxy Service Panel’s settings support Material 3 light and dark themes and are available in Japanese and English.
 
-## String compatibility
+- **Display** — Turn formatting on or off and set the text size (12–20 sp). On supported devices, you can toggle dynamic colors (Material You) to match your wallpaper. The app uses the default blue theme when dynamic colors are off or unavailable.
+- **Preview** — Check the layout with sample data.
+- **About** — Check module status or open **Open-source licenses**. The library list and license text share a full-screen interface where you can search for libraries and copy license text.
 
-Fixed Service Mode rows disappearing or losing text when they contain certain whitespace.
+## First unlock after boot
+
+Initialization that depends on settings or cached discovery results waits for the first unlock after boot. The module listens for the Android unlock event without polling or running a resident service. Locking the device again does not repeat initialization. Screen-off power saving and security behavior remain unchanged.
+
+## Crash protection
+
+Formatting errors restore the stock layout. Crash protection (`PhoneGuard`) automatically disables formatting after **three crashes within two minutes** while the formatted screen is visible. It excludes unrelated background ANRs (application not responding), manual reloads, and exits with unknown causes.
+
+Protection resets automatically when the module version, target app version, or OS build fingerprint (`Build.FINGERPRINT`) changes. To resume formatting manually, select **Clear protection and enable** on the **About** tab.
+
+To keep the main thread responsive, `PhoneGuard` runs disk writes and state checks on a dedicated background thread.
 
 ## Compatibility after updates
 
-After a target-app update, open this module once to finish preparation, then reopen the target. Discovery results are stored in this module's own internal app data and reused while unchanged. No other OneUI Mods app is required. Features stop applying when a unique compatible target cannot be confirmed. Compatibility with every OS or app update is not guaranteed.
+After updating the target app, open Galaxy Service Panel once, wait for preparation to finish, then reopen Service Mode. No other OneUI Mods app is required.
 
-[Build environment / ビルド環境](docs/build-environment.md)
+The module caches DexKit discovery results in its private storage. Each cache generation reflects the module, target app, OS, and other compatibility inputs. The module reuses results without rescanning while the generation stays the same. Features are skipped if a unique match cannot be found. Compatibility with every OS or app update is not guaranteed.
+
+## Limitations
+
+The module changes only the display. Modem settings, frequencies, SIM settings, and diagnostic refresh intervals stay unchanged. The module does not save or transmit diagnostic values and copies them only on request. It never automatically restarts the phone process or device.
+
+## Release APK optimizations
+
+The release build uses R8 to shrink DEX code and resources. It includes only `arm64-v8a` native libraries and Japanese (`ja`) and English (`en`) language resources. These optimizations reduce APK size and the amount of memory occupied by resident DEX code in the phone process.
+
+## Development and licenses
+
+See the [developer guide (Japanese)](docs/development.md) and [build environment](docs/build-environment.md) for build instructions, architecture, and verification. Report problems in [Issues](https://github.com/OneUI-Mods/galaxy-service-panel/issues) with your device model, OS and target app versions, and steps to reproduce.
+
+See [LICENSE](LICENSE) for the module license and the in-app or bundled third-party notices for dependencies. This is not an official Samsung app.
+
+[OneUI Mods app catalog](https://github.com/OneUI-Mods)
