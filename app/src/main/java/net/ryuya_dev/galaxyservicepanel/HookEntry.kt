@@ -8,6 +8,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.util.Log
+import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.FileDeoptCacheStore
 import net.ryuya_dev.galaxyservicepanel.compat.DexRuntimeCache
 import net.ryuya_dev.galaxyservicepanel.compat.DexSymbols
 import net.ryuya_dev.galaxyservicepanel.compat.compatibleDeclaredMethod
@@ -27,9 +30,8 @@ import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Consumer
-import kotlin.math.log
 
-/* Hooks only the Service Mode Activity; no system-wide Activity or telephony method hooks. */
+/** サービスモードの Activity だけを対象とし、共通の Activity や電話機能にはフックしない。 */
 class HookEntry : XposedModule() {
     private val firstUnlock = FirstUnlockGate()
     private companion object {
@@ -40,6 +42,7 @@ class HookEntry : XposedModule() {
     private var hostLoader: ClassLoader? = null
     private var reconnectState: Array<*>? = null
     @Volatile private var retired = false
+    @Volatile private var autoDeopt: AutoDeoptSession? = null
     private val installed = Collections.synchronizedSet(
         Collections.newSetFromMap(WeakHashMap<ClassLoader, Boolean>()),
     )
@@ -62,15 +65,12 @@ class HookEntry : XposedModule() {
             bootstrap.getAndSet(null)?.unhook()
             firstUnlock.run(context) {
                 DexSymbols.whenPrepared(context) {
-                    if (!retired && installActivity(loader)) {
-                        host = context
-                        hostLoader = loader
-                    }
+                    installGuardedActivity(context, loader)
                 }
             }
         }
 
-        // Service Mode may be loaded into a phone process whose Application is already attached.
+        // 電話プロセスではサービスモードの読み込み時点で Application が接続済みの場合がある。
         currentApplication()?.let(::start)
         if (started.get()) return
         val attach = Application::class.java.getDeclaredMethod("attach", Context::class.java)
@@ -80,7 +80,7 @@ class HookEntry : XposedModule() {
             result
         }
         bootstrap.set(handle)
-        // Close the race between the first read and registration of the temporary hook.
+        // 初回確認から一時フックの登録までに接続された場合も拾う。
         currentApplication()?.let(::start)
         if (started.get()) bootstrap.getAndSet(null)?.unhook()
     }
@@ -122,18 +122,23 @@ class HookEntry : XposedModule() {
                     // com.android.phone等の待機中プロセス（ServiceMode未起動）でも安全に世代交代し、拒否連発によるDEXリークを防ぐ。
                     param.setSavedInstanceState(arrayOf(IDLE_STATE))
                 }
-                retired = true
+                retireHooks()
                 main.removeCallbacksAndMessages(null)
-                DexSymbols.detachObserver()
                 return@handOff true
             }
             if (!PanelController.canRetire()) return@handOff false
             param.setSavedInstanceState(arrayOf(context, loader, Application.getProcessName()))
-            retired = true
-            DexSymbols.detachObserver()
+            retireHooks()
             PanelController.retire()
             true
         }
+    }
+
+    private fun retireHooks() {
+        retired = true
+        autoDeopt?.retire()
+        autoDeopt = null
+        DexSymbols.detachObserver()
     }
 
     override fun onHotReloaded(param: HotReloadedParam) {
@@ -151,9 +156,7 @@ class HookEntry : XposedModule() {
             reconnectState = state
             param.oldHookHandles.forEach { it.unhook() }
             DexSymbols.whenPrepared(context, requireProof = true) {
-                if (reconnectState !== state || !installActivity(loader)) return@whenPrepared
-                host = context
-                hostLoader = loader
+                if (reconnectState !== state || !installGuardedActivity(context, loader)) return@whenPrepared
                 reconnectState = null
                 log(4, "GalaxyServicePanel", "ONEUI_MODS_HOT_RELOAD package=${BuildConfig.APPLICATION_ID} " +
                     "version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
@@ -162,7 +165,20 @@ class HookEntry : XposedModule() {
         }) { "Service Mode main thread was unavailable" }
     }
 
-    private fun installActivity(loader: ClassLoader): Boolean {
+    private fun installGuardedActivity(context: Context, loader: ClassLoader): Boolean {
+        if (retired) return false
+        if (!ServicePanelCrashGuard.beginAttempt(context)) {
+            log(Log.WARN, "GalaxyServicePanel", "未完了の試行が続いたため、サービスモードのフック登録を見送ります")
+            return false
+        }
+        if (!installActivity(context, loader)) return false
+        ServicePanelCrashGuard.markHealthy(context)
+        host = context
+        hostLoader = loader
+        return true
+    }
+
+    private fun installActivity(context: Context, loader: ClassLoader): Boolean {
         val handles = ArrayList<HookHandle?>()
         try {
             val activity =
@@ -220,6 +236,20 @@ class HookEntry : XposedModule() {
                         },
                     ),
             )
+            val deopt = AutoDeoptSession(
+                module = this,
+                loader = loader,
+                moduleInfo = runCatching { moduleApplicationInfo }.getOrNull(),
+                moduleVersion = BuildConfig.VERSION_CODE,
+                feature = "service_panel_activity",
+                logTag = "GalaxyServicePanel",
+                cacheStore = FileDeoptCacheStore(context.createDeviceProtectedStorageContext().codeCacheDir),
+            )
+            deopt.recordAll(listOf(create, resume, pause, destroy))
+            runCatching { deopt.deoptimizeClassesSync(activity) }
+            runCatching { deopt.scheduleCallGraph(context) }
+            autoDeopt?.retire()
+            autoDeopt = deopt
             log(
                 4,
                 "GalaxyServicePanel",
