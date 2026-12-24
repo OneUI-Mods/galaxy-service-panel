@@ -31,6 +31,23 @@ internal object ServicePanelCrashGuard {
         resetEpoch: Long = 0L,
     ) = markHealthy(stateFile(context), moduleVersion, guard.hostSignature(context), resetEpoch)
 
+    fun isBlocked(
+        context: Context,
+        moduleVersion: Int = BuildConfig.VERSION_CODE,
+        resetEpoch: Long = 0L,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = isBlocked(
+        stateFile(context), moduleVersion, guard.hostSignature(context), resetEpoch, nowMs,
+    )
+
+    fun syncResetEpoch(
+        context: Context,
+        moduleVersion: Int = BuildConfig.VERSION_CODE,
+        resetEpoch: Long,
+    ): Boolean = syncResetEpoch(
+        stateFile(context), moduleVersion, guard.hostSignature(context), resetEpoch,
+    )
+
     internal fun beginAttempt(
         file: File,
         moduleVersion: Int,

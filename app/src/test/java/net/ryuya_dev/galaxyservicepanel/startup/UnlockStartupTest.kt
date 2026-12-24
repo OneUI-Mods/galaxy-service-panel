@@ -72,4 +72,25 @@ class UnlockStartupTest {
         assertEquals(1, calls)
         assertEquals(1, disposed)
     }
+
+    @Test
+    fun cancellationDisposesOnceAndSuppressesLateUnlock() {
+        var unlocked = false
+        var calls = 0
+        var disposed = 0
+        lateinit var signal: () -> Unit
+        val startup = UnlockStartup({ unlocked }) { callback ->
+            signal = callback
+            val unsubscribe: () -> Unit = { disposed++ }
+            unsubscribe
+        }
+
+        val handle = startup.run { calls++ }
+        handle.cancel()
+        handle.cancel()
+        unlocked = true
+        signal()
+        assertEquals(1, disposed)
+        assertEquals(0, calls)
+    }
 }

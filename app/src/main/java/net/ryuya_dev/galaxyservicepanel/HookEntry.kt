@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -11,63 +12,95 @@ import android.os.Process
 import android.util.Log
 import dev.ryuya.xposedkit.AutoDeoptSession
 import dev.ryuya.xposedkit.FileDeoptCacheStore
-import net.ryuya_dev.galaxyservicepanel.compat.DexRuntimeCache
-import net.ryuya_dev.galaxyservicepanel.compat.DexSymbols
-import net.ryuya_dev.galaxyservicepanel.compat.compatibleDeclaredMethod
-import net.ryuya_dev.galaxyservicepanel.startup.FirstUnlockGate
-import io.github.libxposed.api.XposedInterface.Chain
+import dev.ryuya.xposedkit.HookTransaction
+import dev.ryuya.xposedkit.HotReloadGate
+import dev.ryuya.xposedkit.PendingOldHooks
+import dev.ryuya.xposedkit.ProcessGuards
 import io.github.libxposed.api.XposedInterface.HookHandle
-import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.reflect.Modifier
-import java.util.ArrayList
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import java.util.function.Consumer
+import net.ryuya_dev.galaxyservicepanel.compat.DexRuntimeCache
+import net.ryuya_dev.galaxyservicepanel.compat.DexSymbols
+import net.ryuya_dev.galaxyservicepanel.compat.compatibleDeclaredMethod
+import net.ryuya_dev.galaxyservicepanel.startup.FirstUnlockGate
 
 /** サービスモードの Activity だけを対象とし、共通の Activity や電話機能にはフックしない。 */
 class HookEntry : XposedModule() {
-    private val firstUnlock = FirstUnlockGate()
     private companion object {
-        const val IDLE_STATE = "IDLE"
+        const val TAG = "GalaxyServicePanel"
     }
+
     private val main = Handler(Looper.getMainLooper())
-    private var host: Context? = null
-    private var hostLoader: ClassLoader? = null
-    private var reconnectState: Array<*>? = null
-    @Volatile private var retired = false
+    private val firstUnlock = FirstUnlockGate()
+    private val hotReloadGate = HotReloadGate(::logCleanupFailure)
+    private val pendingOldHooks = PendingOldHooks(::logCleanupFailure)
+    private val lifecycle = HookLifecycleHandoff<Context>(hotReloadGate, firstUnlock)
+    private val guard = GuardedInstallCoordinator()
+    private val guardWorker =
+        BackgroundExecutors.serial("ServicePanelHookGuard", daemon = true, idleMillis = 10_000L)
+    @Volatile private var guardObserver: GuardObserver? = null
+    @Volatile private var loadedProcessName: String? = null
     @Volatile private var autoDeopt: AutoDeoptSession? = null
     private val installed = Collections.synchronizedSet(
         Collections.newSetFromMap(WeakHashMap<ClassLoader, Boolean>()),
     )
 
+    init {
+        hotReloadGate.addRetireAction { main.removeCallbacksAndMessages(null) }
+        hotReloadGate.addRetireAction { guardWorker.shutdown() }
+        hotReloadGate.addRetireAction {
+            autoDeopt?.retire()
+            autoDeopt = null
+        }
+        hotReloadGate.addRetireAction { pendingOldHooks.unhookAll() }
+        hotReloadGate.addRetireAction { detachGuardObserver() }
+        hotReloadGate.addRetireAction { DexSymbols.detachObserver() }
+    }
+
+    private fun logCleanupFailure(error: Throwable) {
+        Log.w(TAG, "フックまたは監視の解除に失敗しました", error)
+    }
+
     override fun onModuleLoaded(param: ModuleLoadedParam) {
+        loadedProcessName = param.processName
         DexRuntimeCache.configureModule(moduleApplicationInfo)
     }
 
+    private fun currentProcessName(): String = loadedProcessName ?: Application.getProcessName()
+
     override fun onPackageReady(param: PackageReadyParam) {
         if (ConfigProvider.TARGET != param.packageName || HookProfile.current() == null) return
+        // 電話プロセスに後から読み込まれるパッケージも対象とする。
+        if (ProcessGuards.isIsolatedProcess() || ProcessGuards.isSystemProcess(currentProcessName())) return
         val loader = param.classLoader
-        if (!installed.add(loader)) return
+        hotReloadGate.track()
+        hotReloadGate.runOrBypass(bypass = {}) {
+            if (installed.add(loader)) bootstrapActivity(loader)
+        }
+    }
 
+    private fun bootstrapActivity(loader: ClassLoader) {
         val started = AtomicBoolean()
         val bootstrap = AtomicReference<HookHandle?>()
+        val cleanup = hotReloadGate.addRetireAction { bootstrap.getAndSet(null)?.unhook() }
+
         fun start(base: Context) {
-            if (retired || started.get()) return
+            if (hotReloadGate.isRetired || started.get()) return
             val context = serviceModeContext(base) ?: return
             if (!started.compareAndSet(false, true)) return
-            bootstrap.getAndSet(null)?.unhook()
-            firstUnlock.run(context) {
-                DexSymbols.whenPrepared(context) {
-                    installGuardedActivity(context, loader)
-                }
-            }
+            val target = lifecycle.begin(context, loader, currentProcessName())
+            cleanup.cancel()
+            runCatching { bootstrap.getAndSet(null)?.unhook() }.onFailure(::logCleanupFailure)
+            prepareActivity(context, loader, target, isHotReload = false)
         }
 
         // 電話プロセスではサービスモードの読み込み時点で Application が接続済みの場合がある。
@@ -75,14 +108,30 @@ class HookEntry : XposedModule() {
         if (started.get()) return
         val attach = Application::class.java.getDeclaredMethod("attach", Context::class.java)
         val handle = hook(attach).setId("service-panel-bootstrap").intercept { chain ->
-            val result = chain.proceed()
-            (chain.args[0] as? Context)?.let(::start)
-            result
+            hotReloadGate.invoke(chain) {
+                val result = chain.proceed()
+                (chain.args[0] as? Context)?.let(::start)
+                result
+            }
         }
         bootstrap.set(handle)
         // 初回確認から一時フックの登録までに接続された場合も拾う。
         currentApplication()?.let(::start)
         if (started.get()) bootstrap.getAndSet(null)?.unhook()
+    }
+
+    private fun prepareActivity(
+        context: Context,
+        loader: ClassLoader,
+        target: Array<Any>,
+        isHotReload: Boolean,
+    ) {
+        firstUnlock.run(context) {
+            if (hotReloadGate.isRetired || lifecycle.pendingTarget !== target) return@run
+            DexSymbols.whenPrepared(context, requireProof = isHotReload) {
+                installGuardedActivity(context, loader, target, isHotReload)
+            }
+        }
     }
 
     private fun currentApplication(): Application? =
@@ -109,77 +158,164 @@ class HookEntry : XposedModule() {
         }
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean {
-        return MainThreadReload.run(main) handOff@{
-            val context = host
-            val loader = hostLoader
-            if (context == null || loader == null) {
-                val pending = reconnectState
-                if (pending != null) {
-                    param.setSavedInstanceState(pending)
-                    reconnectState = null
-                } else {
-                    // com.android.phone等の待機中プロセス（ServiceMode未起動）でも安全に世代交代し、拒否連発によるDEXリークを防ぐ。
-                    param.setSavedInstanceState(arrayOf(IDLE_STATE))
-                }
-                retireHooks()
-                main.removeCallbacksAndMessages(null)
-                return@handOff true
-            }
-            if (!PanelController.canRetire()) return@handOff false
-            param.setSavedInstanceState(arrayOf(context, loader, Application.getProcessName()))
-            retireHooks()
-            PanelController.retire()
-            true
+    override fun onHotReloading(param: HotReloadingParam): Boolean =
+        MainThreadReload.run(main) {
+            lifecycle.handOff(
+                processName = ::currentProcessName,
+                save = { param.setSavedInstanceState(it) },
+                canRetirePanel = { PanelController.canRetire() },
+                retirePanel = { PanelController.retire() },
+            )
         }
-    }
-
-    private fun retireHooks() {
-        retired = true
-        autoDeopt?.retire()
-        autoDeopt = null
-        DexSymbols.detachObserver()
-    }
 
     override fun onHotReloaded(param: HotReloadedParam) {
-        DexRuntimeCache.configureModule(moduleApplicationInfo)
-        val state = param.savedInstanceState as? Array<*> ?: return
-        if (state.firstOrNull() == IDLE_STATE) {
-            param.oldHookHandles.forEach { it.unhook() }
-            return
+        pendingOldHooks.track(param.oldHookHandles)
+        try {
+            DexRuntimeCache.configureModule(moduleApplicationInfo)
+            loadedProcessName = param.processName
+            val state = param.savedInstanceState as? Array<*> ?: return
+            if (state.firstOrNull() == HookLifecycleHandoff.IDLE_STATE) return
+            val base = state.getOrNull(0) as? Context ?: return
+            val context = serviceModeContext(base) ?: return
+            val loader = state.getOrNull(1) as? ClassLoader ?: return
+            if (state.getOrNull(2) != param.processName) return
+            check(MainThreadReload.run(main) {
+                pendingOldHooks.unhookAfter {
+                    hotReloadGate.track()
+                    installed.add(loader)
+                    val handoff = lifecycle.begin(context, loader, currentProcessName())
+                    prepareActivity(context, loader, handoff, isHotReload = true)
+                    true
+                }
+            }) { "サービスモードのメインスレッドに接続できませんでした" }
+        } finally {
+            // 保存情報の不備やメインスレッドへの切り替え失敗でも旧世代を残さない。
+            pendingOldHooks.unhookAll()
         }
-        val base = state.getOrNull(0) as? Context ?: return
-        val context = serviceModeContext(base) ?: return
-        val loader = state.getOrNull(1) as? ClassLoader ?: return
-        if (state.getOrNull(2) != param.processName) return
-        check(MainThreadReload.run(main) {
-            reconnectState = state
-            param.oldHookHandles.forEach { it.unhook() }
-            DexSymbols.whenPrepared(context, requireProof = true) {
-                if (reconnectState !== state || !installGuardedActivity(context, loader)) return@whenPrepared
-                reconnectState = null
-                log(4, "GalaxyServicePanel", "ONEUI_MODS_HOT_RELOAD package=${BuildConfig.APPLICATION_ID} " +
-                    "version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
-            }
-            true
-        }) { "Service Mode main thread was unavailable" }
     }
 
-    private fun installGuardedActivity(context: Context, loader: ClassLoader): Boolean {
-        if (retired) return false
-        if (!ServicePanelCrashGuard.beginAttempt(context)) {
-            log(Log.WARN, "GalaxyServicePanel", "未完了の試行が続いたため、サービスモードのフック登録を見送ります")
-            return false
+    private fun queryResetNonce(context: Context): Long = runCatching {
+        val uri = ConfigProvider.URI ?: return 0L
+        val client = context.contentResolver.acquireUnstableContentProviderClient(uri) ?: return 0L
+        try {
+            client.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(2) else 0L
+            } ?: 0L
+        } finally {
+            runCatching { client.close() }
         }
-        if (!installActivity(context, loader)) return false
-        ServicePanelCrashGuard.markHealthy(context)
-        host = context
-        hostLoader = loader
+    }.getOrDefault(0L)
+
+    private fun runGuardTask(action: () -> Unit) {
+        if (hotReloadGate.isRetired || guardWorker.isShutdown) return
+        try {
+            guardWorker.execute {
+                if (hotReloadGate.isRetired || guardWorker.isShutdown) return@execute
+                runCatching(action).onFailure { Log.w(TAG, "保護状態の同期に失敗しました", it) }
+            }
+        } catch (_: RejectedExecutionException) {
+            // 退避による停止と投入が競合した場合は処理を破棄する。
+        }
+    }
+
+    private fun reportBlockedStatus(context: Context) {
+        val uri = ConfigProvider.URI ?: return
+        val observer = guardObserver
+        runGuardTask {
+            // 初回照会と監視登録の間にリセットされた場合は、古い停止状態を上書きしない。
+            if (observer != null && observer.checkForReset()) return@runGuardTask
+            if (hotReloadGate.isRetired || guardWorker.isShutdown) return@runGuardTask
+            val data = Bundle().apply { putString("state", "blocked") }
+            DexRuntimeCache.callUnstable(context, uri, "status", null, data)
+        }
+    }
+
+    private fun installGuardedActivity(
+        context: Context,
+        loader: ClassLoader,
+        target: Array<Any>,
+        isHotReload: Boolean,
+        prefetchedResetEpoch: Long? = null,
+    ): Boolean {
+        if (hotReloadGate.isRetired || lifecycle.pendingTarget !== target) return false
+        val resetEpoch = prefetchedResetEpoch ?: queryResetNonce(context)
+        val success = guard.attempt(
+            resetEpoch = resetEpoch,
+            beginAttempt = { ServicePanelCrashGuard.beginAttempt(context, resetEpoch = it) },
+            install = { installActivity(context, loader) },
+            isBlocked = { ServicePanelCrashGuard.isBlocked(context, resetEpoch = it) },
+            markHealthy = { ServicePanelCrashGuard.markHealthy(context, resetEpoch = it) },
+            onBlocked = { onCrashGuardBlocked(context, loader, target, resetEpoch, isHotReload) },
+            reportBlocked = { reportBlockedStatus(context) },
+        )
+        if (!success) return false
+        detachGuardObserver()
+        lifecycle.installed(context, loader)
+        if (isHotReload) {
+            log(Log.INFO, TAG, "ONEUI_MODS_HOT_RELOAD package=${BuildConfig.APPLICATION_ID} " +
+                "version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
+        }
         return true
     }
 
+    private fun onCrashGuardBlocked(
+        context: Context,
+        loader: ClassLoader,
+        target: Array<Any>,
+        resetEpoch: Long,
+        isHotReload: Boolean,
+    ) {
+        log(Log.WARN, TAG, "未完了の試行が続いたため、サービスモードのフック登録を見送ります")
+        val uri = ConfigProvider.URI ?: return
+        val current = guardObserver
+        if (current != null && current.target === target) {
+            current.blockedEpoch = resetEpoch
+            return
+        }
+        detachGuardObserver()
+        val observer = GuardObserver(context, loader, target, resetEpoch, isHotReload)
+        guardObserver = observer
+        runCatching { context.contentResolver.registerContentObserver(uri, false, observer) }
+            .onFailure {
+                detachGuardObserver()
+                Log.w(TAG, "保護解除の監視を開始できませんでした", it)
+            }
+    }
+
+    private fun detachGuardObserver() {
+        val observer = guardObserver ?: return
+        guardObserver = null
+        runCatching { observer.context.contentResolver.unregisterContentObserver(observer) }
+            .onFailure(::logCleanupFailure)
+    }
+
+    private inner class GuardObserver(
+        val context: Context,
+        private val loader: ClassLoader,
+        val target: Array<Any>,
+        @Volatile var blockedEpoch: Long,
+        private val isHotReload: Boolean,
+    ) : ContentObserver(main) {
+        override fun onChange(selfChange: Boolean) {
+            if (guardObserver === this) runGuardTask { checkForReset() }
+        }
+
+        fun checkForReset(): Boolean {
+            val nextNonce = queryResetNonce(context)
+            if (guardObserver !== this || hotReloadGate.isRetired) return true
+            if (nextNonce <= 0L || nextNonce == blockedEpoch) return false
+            main.post {
+                if (guardObserver !== this || nextNonce == blockedEpoch) return@post
+                // 同じ通知が複数届いても、新しい世代を使って試行するのは一度だけにする。
+                blockedEpoch = nextNonce
+                installGuardedActivity(context, loader, target, isHotReload, prefetchedResetEpoch = nextNonce)
+            }
+            return true
+        }
+    }
+
     private fun installActivity(context: Context, loader: ClassLoader): Boolean {
-        val handles = ArrayList<HookHandle?>()
+        val transaction = HookTransaction(::logCleanupFailure)
         try {
             val activity =
                 DexSymbols.findClass(ConfigProvider.TARGET + ".ServiceModeApp", false, loader)
@@ -193,48 +329,40 @@ class HookEntry : XposedModule() {
             val resume = lifecycle("onResume")
             val pause = lifecycle("onPause")
             val destroy = lifecycle("onDestroy")
-            handles.add(
-                hook(create)
-                    .setId("service-panel-create")
-                    .intercept(
-                        Hooker { chain: Chain? ->
-                            val result = chain!!.proceed()
-                            if (!retired) PanelController.created(chain!!.getThisObject() as Activity)
-                            result
-                        },
-                    ),
+            transaction.addHook(
+                hook(create).setId("service-panel-create").intercept { chain ->
+                    hotReloadGate.invoke(chain) {
+                        val result = chain.proceed()
+                        PanelController.created(chain.getThisObject() as Activity)
+                        result
+                    }
+                },
             )
-            handles.add(
-                hook(resume)
-                    .setId("service-panel-resume")
-                    .intercept(
-                        Hooker { chain: Chain? ->
-                            val result = chain!!.proceed()
-                            if (!retired) PanelController.resumed(chain!!.getThisObject() as Activity)
-                            result
-                        },
-                    ),
+            transaction.addHook(
+                hook(resume).setId("service-panel-resume").intercept { chain ->
+                    hotReloadGate.invoke(chain) {
+                        val result = chain.proceed()
+                        PanelController.resumed(chain.getThisObject() as Activity)
+                        result
+                    }
+                },
             )
-            handles.add(
-                hook(pause)
-                    .setId("service-panel-pause")
-                    .intercept(
-                        Hooker { chain: Chain? ->
-                            val result = chain!!.proceed()
-                            if (!retired) PanelController.paused(chain!!.getThisObject() as Activity)
-                            result
-                        },
-                    ),
+            transaction.addHook(
+                hook(pause).setId("service-panel-pause").intercept { chain ->
+                    hotReloadGate.invoke(chain) {
+                        val result = chain.proceed()
+                        PanelController.paused(chain.getThisObject() as Activity)
+                        result
+                    }
+                },
             )
-            handles.add(
-                hook(destroy)
-                    .setId("service-panel-destroy")
-                    .intercept(
-                        Hooker { chain: Chain? ->
-                            if (!retired) PanelController.destroyed(chain!!.getThisObject() as Activity?)
-                            chain!!.proceed()
-                        },
-                    ),
+            transaction.addHook(
+                hook(destroy).setId("service-panel-destroy").intercept { chain ->
+                    hotReloadGate.invoke(chain) {
+                        PanelController.destroyed(chain.getThisObject() as Activity?)
+                        chain.proceed()
+                    }
+                },
             )
             val deopt = AutoDeoptSession(
                 module = this,
@@ -242,27 +370,21 @@ class HookEntry : XposedModule() {
                 moduleInfo = runCatching { moduleApplicationInfo }.getOrNull(),
                 moduleVersion = BuildConfig.VERSION_CODE,
                 feature = "service_panel_activity",
-                logTag = "GalaxyServicePanel",
+                logTag = TAG,
                 cacheStore = FileDeoptCacheStore(context.createDeviceProtectedStorageContext().codeCacheDir),
             )
+            transaction.addCleanup { deopt.retire() }
             deopt.recordAll(listOf(create, resume, pause, destroy))
             runCatching { deopt.deoptimizeClassesSync(activity) }
             runCatching { deopt.scheduleCallGraph(context) }
             autoDeopt?.retire()
+            log(Log.INFO, TAG, "Service Mode presentation hooks ready: " + HookProfile.current()!!.name)
+            transaction.commit()
             autoDeopt = deopt
-            log(
-                4,
-                "GalaxyServicePanel",
-                "Service Mode presentation hooks ready: " + HookProfile.current()!!.name,
-            )
             return true
         } catch (error: Throwable) {
-            handles.forEach(Consumer { h: HookHandle? -> h!!.unhook() })
-            log(
-                6,
-                "GalaxyServicePanel",
-                "Unsupported Service Mode layout: " + error.javaClass.getSimpleName(),
-            )
+            transaction.rollback()
+            log(Log.ERROR, TAG, "Unsupported Service Mode layout: " + error.javaClass.simpleName)
             return false
         }
     }

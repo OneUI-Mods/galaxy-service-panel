@@ -1,49 +1,84 @@
 package net.ryuya_dev.galaxyservicepanel.startup
 
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.os.UserManager
 import android.util.Log
-import java.util.concurrent.atomic.AtomicBoolean
+import dev.ryuya.xposedkit.CancelHandle
+import dev.ryuya.xposedkit.UnlockGate
 
-/** Defer CE-dependent setup until first unlock; normal later locks do not stop it. */
-internal class FirstUnlockGate {
-    private val waiting = AtomicBoolean()
+/** 初回のロック解除まで待機し、世代交代後は新しい通知も受け付けない。 */
+internal class FirstUnlockGate internal constructor(
+    private val isUnlocked: (Context?) -> Boolean,
+    private val subscribe: (Context?, () -> Unit) -> CancelHandle,
+    private val onError: (Throwable) -> Unit,
+) {
+    constructor() : this(
+        { UnlockGate.isUnlocked(checkNotNull(it)) },
+        { context, ready -> UnlockGate.whenUnlocked(checkNotNull(context), ready) },
+        { error -> Log.e("FirstUnlockGate", "ロック解除後の初期化に失敗しました", error) },
+    )
 
-    fun run(context: Context, ready: () -> Unit) {
-        val host = context.applicationContext ?: context
-        fun unlocked() = host.getSystemService(UserManager::class.java)?.isUserUnlocked == true
-        if (unlocked()) {
-            ready()
+    private class Subscription {
+        var handle: CancelHandle? = null
+        var notified = false
+    }
+
+    @Volatile private var cancelled = false
+    private var waiting: Subscription? = null
+
+    fun run(context: Context?, ready: () -> Unit) {
+        val host: Context?
+        val request = synchronized(this) {
+            if (cancelled || waiting != null) return
+            host = context?.applicationContext ?: context
+            if (isUnlocked(host)) null else Subscription().also { waiting = it }
+        }
+        if (request == null) {
+            // ネイティブ初期化の順序を保つため、解除済みなら呼び出し元で同期実行する。
+            if (!cancelled) ready()
             return
         }
-        // Repeated lifecycle callbacks while locked must not add duplicate receivers.
-        if (!waiting.compareAndSet(false, true)) return
-        UnlockStartup(::unlocked) { check ->
-                val receiver =
-                    object : BroadcastReceiver() {
-                        override fun onReceive(context: Context, intent: Intent) {
-                            if (intent.action == Intent.ACTION_USER_UNLOCKED) check()
-                        }
-                    }
-                host.registerReceiver(
-                    receiver,
-                    IntentFilter(Intent.ACTION_USER_UNLOCKED),
-                    Context.RECEIVER_NOT_EXPORTED,
-                )
-                val removeListener: () -> Unit = { host.unregisterReceiver(receiver) }
-                removeListener
+
+        // 通知とハンドルが揃った時点でロック内で一度だけ取り出し、実行はロック外にする。
+        fun takeDelivery(): (() -> Unit)? {
+            if (waiting !== request || !request.notified || request.handle == null) return null
+            waiting = null
+            return {
+                // 遅延通知はフックの保護範囲外なので、例外を電話プロセスへ伝播させない。
+                if (!cancelled) runCatching(ready).onFailure(onError)
             }
-            .run {
-                // A broadcast callback is outside the framework's protective hook boundary.
-                // A failed initialization must leave the host running with its native behavior.
-                try {
-                    ready()
-                } catch (error: Throwable) {
-                    Log.e("FirstUnlockGate", "Deferred initialization stopped", error)
-                }
+        }
+
+        val handle = try {
+            subscribe(host) {
+                synchronized(this) {
+                    request.notified = true
+                    takeDelivery()
+                }?.invoke()
             }
+        } catch (error: Throwable) {
+            synchronized(this) { waiting = null }
+            throw error
+        }
+        val action = synchronized(this) {
+            if (waiting === request) {
+                request.handle = handle
+                takeDelivery()
+            } else {
+                { cancelHandle(handle) }
+            }
+        }
+        action?.invoke()
+    }
+
+    fun cancel() {
+        val handle = synchronized(this) {
+            cancelled = true
+            waiting?.handle.also { waiting = null }
+        }
+        cancelHandle(handle)
+    }
+
+    private fun cancelHandle(handle: CancelHandle?) {
+        runCatching { handle?.cancel() }.onFailure(onError)
     }
 }
