@@ -9,13 +9,8 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings.Global
-import java.io.ByteArrayOutputStream
 import java.util.ArrayList
 import java.util.StringJoiner
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadFactory
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
@@ -99,8 +94,7 @@ class PhoneGuard(context: Context) {
                             ApplicationExitInfo.REASON_SIGNALED -> ExitEvidence.Reason.SIGNAL
                             else -> ExitEvidence.Reason.OTHER
                         }
-                    val trace =
-                        if (reason == ExitEvidence.Reason.CRASH) readBoundedTrace(exit) else null
+                    // Java クラッシュに古い ANR の記録が付く場合があるため、トレースを読み込まない。
                     val evidence =
                         ExitEvidence(
                             pid = exit.pid,
@@ -110,7 +104,6 @@ class PhoneGuard(context: Context) {
                             signal = exit.status,
                             importance = exit.importance,
                             description = exit.description,
-                            trace = trace,
                         )
                     times =
                         CrashWindow.record(
@@ -155,9 +148,8 @@ class PhoneGuard(context: Context) {
     fun recordRuntimeFailure(nonce: Long): Boolean {
         val now = System.currentTimeMillis()
         val saved = preferences()
-        if (nonce > 0L) {
-            reconcileVersionOrNonce(saved, nonce, hostVersion(), Build.FINGERPRINT)
-        }
+        if (nonce < saved.getLong("nonce", 0L)) return false
+        reconcileVersionOrNonce(saved, nonce, hostVersion(), Build.FINGERPRINT)
         val updated = recordFailureIntoWindow(readFailures(saved), now)
         val blocked = saved.getBoolean("blocked", false) || CrashWindow.blocked(updated)
         saved
@@ -243,25 +235,15 @@ class PhoneGuard(context: Context) {
     }
 
     companion object {
-        private const val MAX_TRACE_BYTES = 64 * 1024
-
         @Volatile private var cachedPrefs: SharedPreferences? = null
         @Volatile private var cachedHostVersion: Long? = null
         @Volatile private var cachedBootCount: Int? = null
         @Volatile private var cachedProcessName: String? = null
         @Volatile private var evaluatedPreviousExit: Boolean = false
 
-        private val IO =
-            ThreadPoolExecutor(
-                1,
-                1,
-                10,
-                TimeUnit.SECONDS,
-                LinkedBlockingQueue(),
-                ThreadFactory { task -> Thread(task, "ServicePanelGuard").apply { isDaemon = true } },
-            ).apply { allowCoreThreadTimeOut(true) }
+        private val IO = BackgroundExecutors.serial("ServicePanelGuard", daemon = true, idleMillis = 10_000L)
 
-        internal fun canRetire(): Boolean = IO.activeCount == 0 && IO.queue.isEmpty()
+        internal fun canRetire(): Boolean = IO.canRetire()
 
         internal fun retire() {
             IO.shutdown()
@@ -314,22 +296,5 @@ class PhoneGuard(context: Context) {
             }
             return joiner.toString()
         }
-
-        /** Java クラッシュのスタックトレースを上限 64 KB まで安全に読み取る。 */
-        private fun readBoundedTrace(exit: ApplicationExitInfo): String? =
-            runCatching {
-                exit.traceInputStream?.use { input ->
-                    val output = ByteArrayOutputStream()
-                    val buffer = ByteArray(4096)
-                    var remaining = MAX_TRACE_BYTES
-                    while (remaining > 0) {
-                        val read = input.read(buffer, 0, minOf(buffer.size, remaining))
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
-                        remaining -= read
-                    }
-                    output.toString(Charsets.UTF_8.name())
-                }
-            }.getOrNull()
     }
 }

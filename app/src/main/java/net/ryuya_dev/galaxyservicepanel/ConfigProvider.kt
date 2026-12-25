@@ -15,12 +15,11 @@ import android.os.Process
 import kotlin.jvm.JvmField
 import kotlin.jvm.JvmStatic
 import kotlin.math.max
-import kotlin.math.min
 
 /**
  * 表示設定と CrashGuard ブロック状態を公開・管理する ContentProvider。
  *
- * ステータス書き込みは自アプリおよび対象ホスト UID に限定し、
+ * 設定の読み取りとステータス書き込みは自アプリおよび対象ホスト UID に限定し、
  * モジュール・ホスト・OS (`Build.FINGERPRINT`) 更新時は `query()` / `call()` 側で
  * ブロック状態を自動解除して `enabled` を復元する。
  */
@@ -38,37 +37,44 @@ class ConfigProvider : ContentProvider() {
     ): Cursor {
         require(URI == uri) { "Unknown settings URI" }
         val appContext = context!!
-        // ホストが設定を読み出す前に更新有無を確認し、ブロック自動解除を確実に反映する。
-        reconcileBlockedState(appContext)
-        val p = settings(appContext)!!
+        checkCaller(appContext)
         val result = MatrixCursor(arrayOf("enabled", "font", "nonce"))
-        result.addRow(
-            arrayOf<Any>(
-                if (p.getBoolean(KEY_ENABLED, true) && !p.getBoolean(KEY_BLOCKED, false)) 1 else 0,
-                max(12, min(20, p.getInt(KEY_FONT, 14))),
-                p.getLong(KEY_NONCE, 0L),
-            ),
-        )
+        synchronized(Companion) {
+            reconcileBlockedState(appContext)
+            val prefs = settings(appContext)!!
+            result.addRow(
+                arrayOf<Any>(
+                    if (prefs.getBoolean(KEY_ENABLED, true) && !prefs.getBoolean(KEY_BLOCKED, false)) 1 else 0,
+                    prefs.getInt(KEY_FONT, 14).coerceIn(12, 20),
+                    prefs.getLong(KEY_NONCE, 0L),
+                ),
+            )
+        }
         result.setNotificationUri(appContext.contentResolver, URI)
         return result
     }
 
-    override fun call(method: String, arg: String?, data: Bundle?): Bundle? {
-        val appContext = context!!
+    /** 照会と更新の両方で、設定に触れる前に呼び出し元を確認する。 */
+    private fun checkCaller(appContext: Context): Boolean {
         val uid = Binder.getCallingUid()
-        val own: Boolean = uid == Process.myUid()
-        try {
-            if (
-                !own &&
-                    uid != appContext.packageManager.getApplicationInfo(TARGET, 0).uid
-            )
-                throw SecurityException("Samsung phone UID required")
-        } catch (e: NameNotFoundException) {
-            throw SecurityException(e)
+        val ownUid = Process.myUid()
+        val allowed = try {
+            ConfigAccess.allowed(uid, ownUid) { appContext.packageManager.getApplicationInfo(TARGET, 0).uid }
+        } catch (error: NameNotFoundException) {
+            throw SecurityException(error)
         }
+        if (!allowed) throw SecurityException("Samsung phone UID required")
+        return uid == ownUid
+    }
+
+    override fun call(method: String, arg: String?, data: Bundle?): Bundle {
+        val appContext = context!!
+        val own = checkCaller(appContext)
         reconcileBlockedState(appContext)
         if (method == "disable") {
-            settings(appContext)!!.edit().putBoolean(KEY_ENABLED, false).commit()
+            synchronized(Companion) {
+                settings(appContext)!!.edit().putBoolean(KEY_ENABLED, false).commit()
+            }
             changed(appContext)
             return Bundle.EMPTY
         }
@@ -85,26 +91,30 @@ class ConfigProvider : ContentProvider() {
         ) {
             "Invalid state"
         }
-        val prefs = settings(appContext)!!
-        val now = System.currentTimeMillis()
-        val edit =
-            prefs
-                .edit()
-                .putString(KEY_STATE, state)
-                .putLong(KEY_CHECKED_AT, now)
-        if (state == "blocked") {
-            if (!prefs.getBoolean(KEY_BLOCKED, false)) {
-                edit.putBoolean(KEY_ENABLED_BEFORE_BLOCK, prefs.getBoolean(KEY_ENABLED, true))
+        val nonce = if (data.containsKey(KEY_NONCE)) data.getLong(KEY_NONCE, -1L) else null
+        synchronized(Companion) {
+            val prefs = settings(appContext)!!
+            if (!ConfigAccess.acceptsStatus(prefs.getLong(KEY_NONCE, 0L), nonce)) return Bundle.EMPTY
+            val now = System.currentTimeMillis()
+            val edit =
+                prefs
+                    .edit()
+                    .putString(KEY_STATE, state)
+                    .putLong(KEY_CHECKED_AT, now)
+            if (state == "blocked") {
+                if (!prefs.getBoolean(KEY_BLOCKED, false)) {
+                    edit.putBoolean(KEY_ENABLED_BEFORE_BLOCK, prefs.getBoolean(KEY_ENABLED, true))
+                }
+                edit
+                    .putBoolean(KEY_BLOCKED, true)
+                    .putBoolean(KEY_ENABLED, false)
+                    .putInt(KEY_BLOCKED_MODULE_VERSION, BuildConfig.VERSION_CODE)
+                    .putLong(KEY_BLOCKED_HOST_VERSION, currentHostVersion(appContext))
+                    .putString(KEY_BLOCKED_FINGERPRINT, Build.FINGERPRINT)
             }
-            edit
-                .putBoolean(KEY_BLOCKED, true)
-                .putBoolean(KEY_ENABLED, false)
-                .putInt(KEY_BLOCKED_MODULE_VERSION, BuildConfig.VERSION_CODE)
-                .putLong(KEY_BLOCKED_HOST_VERSION, currentHostVersion(appContext))
-                .putString(KEY_BLOCKED_FINGERPRINT, Build.FINGERPRINT)
+            // ブロック状態の欠損を防ぐため同期コミットを使用する。
+            edit.commit()
         }
-        // ブロック状態の欠損を防ぐため同期コミットを使用する。
-        edit.commit()
         // ステータス変更で設定オブザーバを再帰発火させない。
         return Bundle.EMPTY
     }
@@ -147,17 +157,24 @@ class ConfigProvider : ContentProvider() {
         private const val KEY_BLOCKED_HOST_VERSION = "blocked_host_version"
         private const val KEY_BLOCKED_FINGERPRINT = "blocked_fingerprint"
 
+        internal fun statusData(state: String, nonce: Long) = Bundle().apply {
+            putString(KEY_STATE, state)
+            putLong(KEY_NONCE, nonce)
+        }
+
+        internal fun resetEpoch(context: Context): Long = settings(context)!!.getLong(KEY_NONCE, 0L)
+
         private val resetWorker =
             BackgroundExecutors.serial("ServicePanelGuardReset", daemon = true, idleMillis = 10_000L)
 
         @JvmStatic
-        fun settings(c: Context): SharedPreferences? {
-            return c.getSharedPreferences("config", Context.MODE_PRIVATE)
+        fun settings(context: Context): SharedPreferences? {
+            return context.getSharedPreferences("config", Context.MODE_PRIVATE)
         }
 
         @JvmStatic
-        fun changed(c: Context) {
-            c.contentResolver.notifyChange(URI!!, null)
+        fun changed(context: Context) {
+            context.contentResolver.notifyChange(URI!!, null)
         }
 
         /**
@@ -187,6 +204,7 @@ class ConfigProvider : ContentProvider() {
          * モジュール・ホスト・OS が更新されていた場合、`ConfigProvider` 側のブロック状態を
          * 自動解除して `enabled` を元に戻し、`nonce` を進めて同期保存 (`commit()`) する。
          */
+        @Synchronized
         @JvmStatic
         fun reconcileBlockedState(context: Context): Boolean {
             val prefs = settings(context) ?: return false
@@ -228,6 +246,7 @@ class ConfigProvider : ContentProvider() {
         /**
          * ユーザー操作により保護状態を同期解除 (`commit()`) し、DexKit キャッシュも再探索可能にする。
          */
+        @Synchronized
         @JvmStatic
         fun resetGuard(context: Context) {
             val prefs = settings(context) ?: return
@@ -262,4 +281,13 @@ class ConfigProvider : ContentProvider() {
                 context.packageManager.getPackageInfo(TARGET, 0).longVersionCode
             }.getOrDefault(0L)
     }
+}
+
+/** 初期世代の 0 と未指定の通知を区別する。 */
+internal object ConfigAccess {
+    inline fun allowed(callerUid: Int, ownUid: Int, targetUid: () -> Int) =
+        callerUid == ownUid || callerUid == targetUid()
+
+    fun acceptsStatus(currentNonce: Long, reportedNonce: Long?) =
+        reportedNonce != null && reportedNonce == currentNonce
 }

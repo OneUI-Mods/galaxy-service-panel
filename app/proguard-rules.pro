@@ -3,9 +3,8 @@
 # ==============================================================================
 
 # 積極的なインライン化・アクセス最適化・内部パッケージ集約を有効化
--optimizationpasses 5
 -allowaccessmodification
-# ExitEvidence のスタックトレース判定が ConfigProvider.PACKAGE ("net.ryuya_dev.galaxyservicepanel") を照合するため、自パッケージ配下へ集約する
+# 自パッケージ配下へ集約する
 -repackageclasses 'net.ryuya_dev.galaxyservicepanel.o'
 
 # Vector (libxposed API 102) のエントリーポイントとライフサイクルメソッドを保持
@@ -18,9 +17,21 @@
 }
 
 # AndroidManifest 登録コンポーネント
--keep class net.ryuya_dev.galaxyservicepanel.ModuleApplication { *; }
--keep class net.ryuya_dev.galaxyservicepanel.ConfigProvider { *; }
--keep class net.ryuya_dev.galaxyservicepanel.compat.DexKitProvider { *; }
+-keep class net.ryuya_dev.galaxyservicepanel.ModuleApplication {
+    public <init>();
+    public void onCreate();
+}
+-keep class net.ryuya_dev.galaxyservicepanel.ConfigProvider {
+    public <init>();
+    public boolean onCreate();
+    public android.os.Bundle call(...);
+    public android.database.Cursor query(...);
+}
+-keep class net.ryuya_dev.galaxyservicepanel.compat.DexKitProvider {
+    public <init>();
+    public boolean onCreate();
+    public android.os.Bundle call(...);
+}
 
 # libxposed service の Binder / AIDL / Parcelable 境界のみ保持
 -keep class io.github.libxposed.service.XposedProvider { *; }
@@ -28,7 +39,8 @@
     static void onBinderReceived(android.os.IBinder);
 }
 -keep interface io.github.libxposed.service.I* { *; }
--keep class io.github.libxposed.service.I*$* { *; }
+-keep class io.github.libxposed.service.I*$Stub { *; }
+-keep class io.github.libxposed.service.I*$Stub$Proxy { *; }
 -keep class io.github.libxposed.service.* implements android.os.Parcelable {
     public static final ** CREATOR;
 }

@@ -14,6 +14,7 @@ internal class HookLifecycleHandoff<Host : Any>(
 
     @Volatile var pendingTarget: Array<Any>? = null
         private set
+    private var pendingBootstraps = 0
     private var host: Host? = null
     private var hostLoader: ClassLoader? = null
 
@@ -21,7 +22,15 @@ internal class HookLifecycleHandoff<Host : Any>(
         hotReloadGate.addRetireAction { firstUnlock.cancel() }
     }
 
+    /** Application の接続前は引き継げる Context がないので退避させない。 */
+    @Synchronized
+    fun awaitingAttach() {
+        pendingBootstraps++
+    }
+
+    @Synchronized
     fun begin(context: Host, loader: ClassLoader, processName: String): Array<Any> {
+        if (pendingBootstraps > 0) pendingBootstraps--
         val target = arrayOf<Any>(context, loader, processName)
         pendingTarget = target
         return target
@@ -41,6 +50,7 @@ internal class HookLifecycleHandoff<Host : Any>(
         canRetirePanel: () -> Boolean,
         retirePanel: () -> Unit,
     ): Boolean {
+        if (pendingBootstraps > 0) return false
         val context = host
         val loader = hostLoader
         if (context == null || loader == null) {

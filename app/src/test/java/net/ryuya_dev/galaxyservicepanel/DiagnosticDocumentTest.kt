@@ -1,6 +1,5 @@
 package net.ryuya_dev.galaxyservicepanel
 
-import java.util.List
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -17,11 +16,11 @@ class DiagnosticDocumentTest {
                     " [2] SIM2 INFORMATION",
                 )
             )
-        assertEquals(3, rows!!.size)
-        assertEquals(3, rows!!.get(1)!!.sourceIndex)
-        assertEquals("1", rows!!.get(1)!!.menuKey)
-        assertEquals(" [1] SIM1 INFORMATION", rows!!.get(1)!!.raw)
-        assertEquals(4, rows!!.get(2)!!.sourceIndex)
+        assertEquals(3, rows.size)
+        assertEquals(3, rows.get(1).sourceIndex)
+        assertEquals("1", rows.get(1).menuKey)
+        assertEquals(" [1] SIM1 INFORMATION", rows.get(1).raw)
+        assertEquals(4, rows.get(2).sourceIndex)
     }
 
     @Test
@@ -35,7 +34,7 @@ class DiagnosticDocumentTest {
                     "RSRP:[-96]",
                 )
             )
-        for (row in rows!!) assertTrue(row!!.menuKey!!.isEmpty())
+        for (row in rows) assertTrue(row.menuKey.isEmpty())
     }
 
     @Test
@@ -50,19 +49,19 @@ class DiagnosticDocumentTest {
             )
         val rows = DiagnosticDocument.parse(source)
         for (i in source.indices) {
-            assertEquals(i, rows!!.get(i)!!.sourceIndex)
-            assertEquals(source.get(i), rows!!.get(i)!!.raw)
+            assertEquals(i, rows.get(i).sourceIndex)
+            assertEquals(source.get(i), rows.get(i).raw)
         }
-        assertEquals(DiagnosticDocument.Section.LTE, rows!!.get(1)!!.section)
-        assertEquals(DiagnosticDocument.Section.NR, rows!!.get(3)!!.section)
-        assertEquals("A:B:C", rows!!.get(4)!!.values!!.get(0)!!.text)
+        assertEquals(DiagnosticDocument.Section.LTE, rows.get(1).section)
+        assertEquals(DiagnosticDocument.Section.NR, rows.get(3).section)
+        assertEquals("A:B:C", rows.get(4).values.get(0).text)
     }
 
     @Test
     fun multipleMetricsKeepLabelsAndMissingValues() {
         val values = DiagnosticDocument.values("LTE RRC:IDLE BAND:3 BW:20")
         assertEquals(
-            List.of<DiagnosticDocument.Value?>(
+            listOf<DiagnosticDocument.Value?>(
                 DiagnosticDocument.Value("LTE RRC", "IDLE"),
                 DiagnosticDocument.Value("BAND", "3"),
                 DiagnosticDocument.Value("BW", "20"),
@@ -70,21 +69,21 @@ class DiagnosticDocumentTest {
             values,
         )
         val missing = DiagnosticDocument.values("NR-RSRP:-- SINR:-- RSRQ:--")
-        assertEquals(3, missing!!.size)
-        assertEquals("--", missing!!.get(0)!!.text)
+        assertEquals(3, missing.size)
+        assertEquals("--", missing.get(0).text)
         assertEquals(
             "PRX0 RSRP",
-            DiagnosticDocument.values("PRX0 RSRP:-96.4, RSRQ:-10")!!.get(0)!!.label,
+            DiagnosticDocument.values("PRX0 RSRP:-96.4, RSRQ:-10").get(0).label,
         )
     }
 
     @Test
     fun unknownAndLongRowsRemainIntact() {
         val value: String = "Unknown field " + "測定".repeat(500)
-        val row = DiagnosticDocument.parse(List.of<String?>(value))!!.get(0)
-        assertEquals(value, row!!.raw)
-        assertEquals(value, row!!.text)
-        assertTrue(row!!.values!!.isEmpty())
+        val row = DiagnosticDocument.parse(listOf<String?>(value)).get(0)
+        assertEquals(value, row.raw)
+        assertEquals(value, row.text)
+        assertTrue(row.values.isEmpty())
     }
 
     @Test
@@ -98,7 +97,7 @@ class DiagnosticDocumentTest {
                         "Serving PLMN(001-01)-LTE",
                         "LTE RRC:IDLE BAND:3 BW:20",
                     )
-                )!!
+                )
             ),
         )
     }

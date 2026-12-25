@@ -4,22 +4,31 @@ import android.content.*
 import android.database.Cursor
 import android.net.Uri
 import android.os.*
+import android.util.Log
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import net.ryuya_dev.galaxyservicepanel.BackgroundExecutors
 import net.ryuya_dev.galaxyservicepanel.BuildConfig
+import net.ryuya_dev.galaxyservicepanel.ConfigProvider
 import org.json.JSONObject
 
 /** モジュール管理下の固定ターゲットを解析しキャッシュするプロバイダ。外部から任意 APK やクエリは受け付けない。 */
 class DexKitProvider : ContentProvider() {
     private val worker = BackgroundExecutors.serial("DexKitFirstStartup")
-    private val results = ConcurrentHashMap<String, Pair<String, GenerationStore.Result>>()
-    private val pending = ConcurrentHashMap.newKeySet<String>()
-    private val discoveryStarts = java.util.concurrent.atomic.AtomicInteger()
+    private val cache = DiscoveryCache(worker, ::reportFailure) {
+        val app = checkNotNull(context)
+        app.contentResolver.notifyChange(Uri.parse("content://${app.packageName}.dexkit/ready"), null)
+    }
+
+    private fun reportFailure(error: Throwable) {
+        Log.w("GalaxyServicePanel", "探索キャッシュを更新できませんでした", error)
+    }
+
+    private val discoveryStarts = AtomicInteger()
 
     override fun onCreate(): Boolean {
         // 起動時のメインスレッドブロックを避けるため、バックグラウンド単一スレッドで初期化する。
-        worker.execute { refresh() }
+        worker.execute { BackgroundExecutors.recover(::reportFailure) { refresh() } }
         return true
     }
 
@@ -33,11 +42,11 @@ class DexKitProvider : ContentProvider() {
 
     private fun identity(pkg: String): Pair<String, List<File>>? =
         try {
-            val c = context!!
-            val info = c.packageManager.getApplicationInfo(pkg, 0)
-            val version = c.packageManager.getPackageInfo(pkg, 0)
+            val app = context!!
+            val info = app.packageManager.getApplicationInfo(pkg, 0)
+            val version = app.packageManager.getPackageInfo(pkg, 0)
             val paths = (listOf(info.sourceDir) + info.splitSourceDirs.orEmpty()).map(::File)
-            val moduleVersion = c.packageManager.getPackageInfo(c.packageName, 0).longVersionCode
+            val moduleVersion = app.packageManager.getPackageInfo(app.packageName, 0).longVersionCode
             val key =
                 buildIdentityKey(
                     schema = DexKitConfig.SCHEMA,
@@ -55,70 +64,62 @@ class DexKitProvider : ContentProvider() {
             null
         }
 
-    private fun refresh() {
-        val c = context ?: return
+    private fun refresh(
+        epoch: Long = cache.epoch,
+        nonce: Long = ConfigProvider.resetEpoch(context!!),
+    ): Map<String, Pair<String, List<File>>> {
+        val app = context ?: return emptyMap()
+        val identities = mutableMapOf<String, Pair<String, List<File>>>()
         for (pkg in DexKitConfig.TARGETS) {
             val profileSdk = DexKitConfig.resolveProfileSdk(pkg, Build.VERSION.SDK_INT) ?: continue
-            val (generation, files) = identity(pkg) ?: continue
-            if (results[pkg]?.first == generation || generation in pending) continue
-            val store = GenerationStore(File(c.filesDir, "dexkit-bindings/$pkg"))
-            val cached = store.readExisting(generation)
-            if (cached != null) {
-                results[pkg] = generation to cached
-                store.pruneExcept(setOf(GenerationStore.digest(generation)))
-                continue
-            }
-            if (!pending.add(generation)) continue
-            worker.execute {
-                try {
-                    val result =
-                        store.readOrExplore(generation) {
-                            discoveryStarts.incrementAndGet()
-                            val profiles = catalog().getJSONArray("profiles")
-                            val output = linkedMapOf<String, String?>()
-                            var matchedProfile = false
-                            for (i in 0 until profiles.length()) {
-                                val profile = profiles.getJSONObject(i)
-                                if (
-                                    profile.getString("package") != pkg ||
-                                        profile.getInt("sdk") != profileSdk
-                                )
-                                    continue
-                                // プロファイルはベース APK を対象とする。未知の split は推測しない。
-                                val resolved = DexKitEngine.explore(files.first(), profile)
-                                for ((key, value) in resolved) {
-                                    if (!output.containsKey(key)) output[key] = value
-                                    else if (output[key] != value) output[key] = null
-                                }
-                                matchedProfile = true
-                            }
-                            check(matchedProfile) { "No reviewed Android profile" }
-                            output
-                        }
-                    results[pkg] = generation to result
-                    store.pruneExcept(setOf(GenerationStore.digest(generation)))
-                    c.contentResolver.notifyChange(
-                        Uri.parse("content://${c.packageName}.dexkit/ready"),
-                        null,
-                    )
-                } finally {
-                    pending.remove(generation)
+            val (identity, files) = identity(pkg) ?: continue
+            val generation = "$identity|reset=$nonce"
+            identities[pkg] = generation to files
+            cache.request(pkg, generation, epoch) {
+                val store = GenerationStore(File(app.filesDir, "dexkit-bindings/$pkg"))
+                val result = store.readOrExplore(generation) {
+                    explore(pkg, files, profileSdk)
                 }
+                if (!result.transient) store.pruneExcept(setOf(GenerationStore.digest(generation)))
+                result
             }
         }
+        return identities
     }
 
-    /** 手動リセット時に全世代のバインディング・機能別キャッシュを削除し再探索を可能にする。 */
-    private fun clearAllCaches() {
-        val c = context ?: return
-        results.clear()
-        for (dirName in listOf("dexkit-bindings", "dexkit-features")) {
-            val root = File(c.filesDir, dirName)
-            root.listFiles()?.forEach { sub ->
-                if (sub.isDirectory) GenerationStore(sub).clear()
+    private fun explore(pkg: String, files: List<File>, profileSdk: Int): Map<String, String?> {
+        discoveryStarts.incrementAndGet()
+        val profiles = catalog().getJSONArray("profiles")
+        val output = linkedMapOf<String, String?>()
+        var matchedProfile = false
+        for (i in 0 until profiles.length()) {
+            val profile = profiles.getJSONObject(i)
+            if (
+                profile.getString("package") != pkg ||
+                    profile.getInt("sdk") != profileSdk
+            )
+                continue
+            // プロファイルはベース APK を対象とする。未知の split は推測しない。
+            val resolved = DexKitEngine.explore(files.first(), profile)
+            for ((key, value) in resolved) {
+                if (!output.containsKey(key)) output[key] = value
+                else if (output[key] != value) output[key] = null
             }
+            matchedProfile = true
         }
-        worker.execute { refresh() }
+        check(matchedProfile) { "No reviewed Android profile" }
+        return output
+    }
+
+    private fun clearAllCaches() {
+        val app = context ?: return
+        cache.reset(clearFiles = {
+            for (dirName in listOf("dexkit-bindings", "dexkit-features")) {
+                File(app.filesDir, dirName).listFiles()?.forEach { sub ->
+                    if (sub.isDirectory) GenerationStore(sub).clear()
+                }
+            }
+        }, refresh = { refresh() })
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
@@ -132,13 +133,14 @@ class DexKitProvider : ContentProvider() {
         if (method == "status") {
             require(own || uid == 2000 || uid == 0) { "Status caller unavailable" }
             refresh()
+            val results = cache.completed()
             return Bundle().apply {
-                putString("state", if (pending.isEmpty()) "idle" else "preparing")
+                putString("state", if (cache.preparing()) "preparing" else "idle")
                 putInt("completed", results.size)
                 putInt("discoveryStarts", discoveryStarts.get())
                 for ((pkg, value) in results) {
-                    putString(pkg, value.second.state)
-                    putInt("$pkg.unresolved", value.second.bindings.values.count { it == null })
+                    putString(pkg, value.state)
+                    putInt("$pkg.unresolved", value.bindings.values.count { it == null })
                 }
             }
         }
@@ -153,26 +155,36 @@ class DexKitProvider : ContentProvider() {
             "Host UID mismatch"
         }
         if (method.startsWith("feature_")) return feature(method, checkNotNull(extras))
-        refresh()
+        val epoch = cache.epoch
+        val nonce = ConfigProvider.resetEpoch(context!!)
+        val identities = refresh(epoch, nonce)
         val merged = linkedMapOf<String, String?>()
-        var ready = true
+        var retry = false
+        var ready = DexKitConfig.TARGETS.isNotEmpty()
         for (pkg in DexKitConfig.TARGETS) {
-            if (!DexKitConfig.hasTargetProfile(pkg, Build.VERSION.SDK_INT)) continue
-            val expected = identity(pkg) ?: continue
-            val result = results[pkg]
-            if (result == null || result.first != expected.first) {
+            val expected = identities[pkg]
+            val result = expected?.let { cache.lookup(pkg, it.first) }
+            if (expected == null || result == null) {
+                ready = false
+                retry = true
+                continue
+            }
+            if (result.state != "ready" || !DexKitConfig.resolved(pkg, result.bindings)) {
                 ready = false
                 continue
             }
-            val data =
-                if (result.second.state == "ready") result.second.bindings
-                else DexKitConfig.CLASSES_BY_TARGET[pkg].orEmpty().associate { "C:$it" to null }
             DexRuntimeCache.putList(merged, "$pkg|paths", expected.second.map { it.path })
-            for ((key, value) in data) merged["$pkg|$key"] = value
+            for ((key, value) in result.bindings) merged["$pkg|$key"] = value
+        }
+        if (epoch != cache.epoch || nonce != ConfigProvider.resetEpoch(context!!)) {
+            ready = false
+            retry = true
         }
         return Bundle().apply {
             putInt("moduleVersion", BuildConfig.VERSION_CODE)
+            putLong("nonce", nonce)
             putBoolean("ready", ready)
+            putBoolean("retry", retry)
             if (ready) {
                 val bytes = GenerationStore.encode(GenerationStore.Result("ready", merged))
                 check(bytes.size <= 512 * 1024) { "Binding bundle too large" }
@@ -196,7 +208,7 @@ class DexKitProvider : ContentProvider() {
             sources.singleOrNull { (_, _, files) -> files.any { it.path == apk } }
                 ?: throw SecurityException("Feature APK is not an installed target")
         val store = GenerationStore(File(context!!.filesDir, "dexkit-features/${source.first}"))
-        val generation = source.second + "|feature=" + rule
+        val generation = source.second + "|reset=" + ConfigProvider.resetEpoch(context!!) + "|feature=" + rule
         return Bundle().apply {
             when (method) {
                 "feature_begin" -> {

@@ -7,7 +7,7 @@ import android.content.res.Resources.Theme
 import android.view.ContextThemeWrapper
 import android.view.LayoutInflater
 
-/* Module resources and classes, but the host Activity's window token and display services. */
+/* リソースとクラスはモジュール側、ウィンドウと画面サービスはホスト側を使う。 */
 class ModuleUiContext(host: Context) : ContextThemeWrapper(host, R.style.AppTheme) {
     private val resources: Resources
     private var inflater: LayoutInflater? = null
@@ -22,8 +22,8 @@ class ModuleUiContext(host: Context) : ContextThemeWrapper(host, R.style.AppThem
 
     override fun getTheme(): Theme? {
         if (theme == null) {
-            // Copying the host Theme also copies unrelated 0x7f attribute IDs and can silently
-            // turn fitsSystemWindows on for every child, discarding explicit view padding.
+            // ホストのテーマをコピーすると無関係な属性 ID まで引き継がれ、
+            // fitsSystemWindows により各ビューの余白が無効になることがある。
             theme = resources.newTheme()
             theme!!.applyStyle(R.style.AppTheme, true)
         }

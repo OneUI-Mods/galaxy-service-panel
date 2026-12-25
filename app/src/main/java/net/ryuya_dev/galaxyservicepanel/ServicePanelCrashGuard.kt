@@ -10,43 +10,22 @@ internal object ServicePanelCrashGuard {
     private const val TAG = "GalaxyServicePanel"
     private val guard = AppCrashGuard(FILE_NAME, TAG)
 
-    private fun stateFile(context: Context): File {
-        // 初回ロック解除前に起動した場合も同じ記録を参照する。
+    /** 同じ登録試行内では端末保護ストレージとホスト識別子を一度だけ取得する。 */
+    fun forHost(context: Context): Host {
         val deContext = context.createDeviceProtectedStorageContext()
-        return File(deContext.filesDir, FILE_NAME)
+        return Host(File(deContext.filesDir, FILE_NAME), guard.hostSignature(context))
     }
 
-    fun beginAttempt(
-        context: Context,
-        moduleVersion: Int = BuildConfig.VERSION_CODE,
-        resetEpoch: Long = 0L,
-        nowMs: Long = System.currentTimeMillis(),
-    ): Boolean = beginAttempt(
-        stateFile(context), moduleVersion, guard.hostSignature(context), resetEpoch, nowMs,
-    )
+    class Host(private val file: File, private val signature: String) {
+        fun beginAttempt(nonce: Long) =
+            beginAttempt(file, BuildConfig.VERSION_CODE, signature, nonce)
 
-    fun markHealthy(
-        context: Context,
-        moduleVersion: Int = BuildConfig.VERSION_CODE,
-        resetEpoch: Long = 0L,
-    ) = markHealthy(stateFile(context), moduleVersion, guard.hostSignature(context), resetEpoch)
+        fun isBlocked(nonce: Long) =
+            isBlocked(file, BuildConfig.VERSION_CODE, signature, nonce)
 
-    fun isBlocked(
-        context: Context,
-        moduleVersion: Int = BuildConfig.VERSION_CODE,
-        resetEpoch: Long = 0L,
-        nowMs: Long = System.currentTimeMillis(),
-    ): Boolean = isBlocked(
-        stateFile(context), moduleVersion, guard.hostSignature(context), resetEpoch, nowMs,
-    )
-
-    fun syncResetEpoch(
-        context: Context,
-        moduleVersion: Int = BuildConfig.VERSION_CODE,
-        resetEpoch: Long,
-    ): Boolean = syncResetEpoch(
-        stateFile(context), moduleVersion, guard.hostSignature(context), resetEpoch,
-    )
+        fun markHealthy(nonce: Long) =
+            markHealthy(file, BuildConfig.VERSION_CODE, signature, nonce)
+    }
 
     internal fun beginAttempt(
         file: File,

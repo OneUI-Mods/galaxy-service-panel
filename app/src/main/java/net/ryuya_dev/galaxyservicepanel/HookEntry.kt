@@ -4,7 +4,6 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
-import android.database.ContentObserver
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -28,6 +27,7 @@ import java.util.WeakHashMap
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import net.ryuya_dev.galaxyservicepanel.compat.DexKitConfig
 import net.ryuya_dev.galaxyservicepanel.compat.DexRuntimeCache
 import net.ryuya_dev.galaxyservicepanel.compat.DexSymbols
 import net.ryuya_dev.galaxyservicepanel.compat.compatibleDeclaredMethod
@@ -47,7 +47,7 @@ class HookEntry : XposedModule() {
     private val guard = GuardedInstallCoordinator()
     private val guardWorker =
         BackgroundExecutors.serial("ServicePanelHookGuard", daemon = true, idleMillis = 10_000L)
-    @Volatile private var guardObserver: GuardObserver? = null
+    @Volatile private var latestNonce = 0L
     @Volatile private var loadedProcessName: String? = null
     @Volatile private var autoDeopt: AutoDeoptSession? = null
     private val installed = Collections.synchronizedSet(
@@ -62,8 +62,7 @@ class HookEntry : XposedModule() {
             autoDeopt = null
         }
         hotReloadGate.addRetireAction { pendingOldHooks.unhookAll() }
-        hotReloadGate.addRetireAction { detachGuardObserver() }
-        hotReloadGate.addRetireAction { DexSymbols.detachObserver() }
+        hotReloadGate.addRetireAction { DexSymbols.retire() }
     }
 
     private fun logCleanupFailure(error: Throwable) {
@@ -89,6 +88,7 @@ class HookEntry : XposedModule() {
     }
 
     private fun bootstrapActivity(loader: ClassLoader) {
+        lifecycle.awaitingAttach()
         val started = AtomicBoolean()
         val bootstrap = AtomicReference<HookHandle?>()
         val cleanup = hotReloadGate.addRetireAction { bootstrap.getAndSet(null)?.unhook() }
@@ -128,8 +128,23 @@ class HookEntry : XposedModule() {
     ) {
         firstUnlock.run(context) {
             if (hotReloadGate.isRetired || lifecycle.pendingTarget !== target) return@run
-            DexSymbols.whenPrepared(context, requireProof = isHotReload) {
-                installGuardedActivity(context, loader, target, isHotReload)
+            runGuardTask {
+                if (lifecycle.pendingTarget !== target) return@runGuardTask
+                DexSymbols.whenPrepared(context) { nonce ->
+                    runGuardTask {
+                        latestNonce = nonce
+                        if (lifecycle.pendingTarget === target) {
+                            installGuardedActivity(context, loader, target, isHotReload, nonce)
+                        }
+                    }
+                }
+                // 初回起動に限り、確認済みのホストは従来の名前と型の照合で先行登録できる。
+                if (!isHotReload) {
+                    val version = context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
+                    if (version in DexKitConfig.KNOWN_VERSIONS[context.packageName].orEmpty()) {
+                        installGuardedActivity(context, loader, target, false, null)
+                    }
+                }
             }
         }
     }
@@ -158,15 +173,21 @@ class HookEntry : XposedModule() {
         }
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean =
-        MainThreadReload.run(main) {
-            lifecycle.handOff(
-                processName = ::currentProcessName,
-                save = { param.setSavedInstanceState(it) },
-                canRetirePanel = { PanelController.canRetire() },
-                retirePanel = { PanelController.retire() },
-            )
+    override fun onHotReloading(param: HotReloadingParam): Boolean {
+        if (!guardWorker.canRetire() || !DexSymbols.canRetire()) return false
+        return MainThreadReload.run(main) {
+            guardWorker.whileIdle {
+                DexSymbols.whileIdle {
+                    lifecycle.handOff(
+                        processName = ::currentProcessName,
+                        save = { param.setSavedInstanceState(it) },
+                        canRetirePanel = { PanelController.canRetire() },
+                        retirePanel = { PanelController.retire() },
+                    )
+                }
+            }
         }
+    }
 
     override fun onHotReloaded(param: HotReloadedParam) {
         pendingOldHooks.track(param.oldHookHandles)
@@ -194,123 +215,72 @@ class HookEntry : XposedModule() {
         }
     }
 
-    private fun queryResetNonce(context: Context): Long = runCatching {
-        val uri = ConfigProvider.URI ?: return 0L
-        val client = context.contentResolver.acquireUnstableContentProviderClient(uri) ?: return 0L
-        try {
-            client.query(uri, null, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getLong(2) else 0L
-            } ?: 0L
-        } finally {
-            runCatching { client.close() }
+    private fun queryResetNonce(context: Context): Long? = runCatching {
+        val uri = ConfigProvider.URI ?: return null
+        val client = context.contentResolver.acquireUnstableContentProviderClient(uri) ?: return null
+        client.use {
+            it.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(2) else null
+            }
         }
-    }.getOrDefault(0L)
+    }.getOrNull()
 
     private fun runGuardTask(action: () -> Unit) {
         if (hotReloadGate.isRetired || guardWorker.isShutdown) return
         try {
             guardWorker.execute {
                 if (hotReloadGate.isRetired || guardWorker.isShutdown) return@execute
-                runCatching(action).onFailure { Log.w(TAG, "保護状態の同期に失敗しました", it) }
+                BackgroundExecutors.recover({ Log.w(TAG, "保護状態の同期に失敗しました", it) }) {
+                    action()
+                }
             }
         } catch (_: RejectedExecutionException) {
             // 退避による停止と投入が競合した場合は処理を破棄する。
         }
     }
 
-    private fun reportBlockedStatus(context: Context) {
-        val uri = ConfigProvider.URI ?: return
-        val observer = guardObserver
-        runGuardTask {
-            // 初回照会と監視登録の間にリセットされた場合は、古い停止状態を上書きしない。
-            if (observer != null && observer.checkForReset()) return@runGuardTask
-            if (hotReloadGate.isRetired || guardWorker.isShutdown) return@runGuardTask
-            val data = Bundle().apply { putString("state", "blocked") }
-            DexRuntimeCache.callUnstable(context, uri, "status", null, data)
-        }
-    }
-
+    /** 世代照会、ホスト識別、保護ファイルの同期保存はすべて guardWorker 上で行う。 */
     private fun installGuardedActivity(
         context: Context,
         loader: ClassLoader,
         target: Array<Any>,
         isHotReload: Boolean,
-        prefetchedResetEpoch: Long? = null,
-    ): Boolean {
-        if (hotReloadGate.isRetired || lifecycle.pendingTarget !== target) return false
-        val resetEpoch = prefetchedResetEpoch ?: queryResetNonce(context)
+        proofNonce: Long?,
+    ) {
+        if (hotReloadGate.isRetired || lifecycle.pendingTarget !== target) return
+        val resetEpoch = queryResetNonce(context)
+        if (resetEpoch == null) {
+            main.postDelayed({
+                runGuardTask { installGuardedActivity(context, loader, target, isHotReload, proofNonce) }
+            }, 5_000L)
+            return
+        }
+        if (proofNonce != null && proofNonce != resetEpoch) {
+            DexSymbols.refresh()
+            return
+        }
+        if (proofNonce != null && !DexSymbols.provenTarget(loader)) return
+        latestNonce = resetEpoch
+        val storage = ServicePanelCrashGuard.forHost(context)
         val success = guard.attempt(
             resetEpoch = resetEpoch,
-            beginAttempt = { ServicePanelCrashGuard.beginAttempt(context, resetEpoch = it) },
+            beginAttempt = storage::beginAttempt,
             install = { installActivity(context, loader) },
-            isBlocked = { ServicePanelCrashGuard.isBlocked(context, resetEpoch = it) },
-            markHealthy = { ServicePanelCrashGuard.markHealthy(context, resetEpoch = it) },
-            onBlocked = { onCrashGuardBlocked(context, loader, target, resetEpoch, isHotReload) },
-            reportBlocked = { reportBlockedStatus(context) },
+            isBlocked = storage::isBlocked,
+            markHealthy = storage::markHealthy,
+            onBlocked = {
+                log(Log.WARN, TAG, "未完了の試行が続いたため、サービスモードのフック登録を見送ります")
+            },
+            reportBlocked = {
+                val data = ConfigProvider.statusData("blocked", resetEpoch)
+                DexRuntimeCache.callUnstable(context, ConfigProvider.URI!!, "status", null, data)
+            },
         )
-        if (!success) return false
-        detachGuardObserver()
+        if (!success) return
         lifecycle.installed(context, loader)
         if (isHotReload) {
             log(Log.INFO, TAG, "ONEUI_MODS_HOT_RELOAD package=${BuildConfig.APPLICATION_ID} " +
                 "version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
-        }
-        return true
-    }
-
-    private fun onCrashGuardBlocked(
-        context: Context,
-        loader: ClassLoader,
-        target: Array<Any>,
-        resetEpoch: Long,
-        isHotReload: Boolean,
-    ) {
-        log(Log.WARN, TAG, "未完了の試行が続いたため、サービスモードのフック登録を見送ります")
-        val uri = ConfigProvider.URI ?: return
-        val current = guardObserver
-        if (current != null && current.target === target) {
-            current.blockedEpoch = resetEpoch
-            return
-        }
-        detachGuardObserver()
-        val observer = GuardObserver(context, loader, target, resetEpoch, isHotReload)
-        guardObserver = observer
-        runCatching { context.contentResolver.registerContentObserver(uri, false, observer) }
-            .onFailure {
-                detachGuardObserver()
-                Log.w(TAG, "保護解除の監視を開始できませんでした", it)
-            }
-    }
-
-    private fun detachGuardObserver() {
-        val observer = guardObserver ?: return
-        guardObserver = null
-        runCatching { observer.context.contentResolver.unregisterContentObserver(observer) }
-            .onFailure(::logCleanupFailure)
-    }
-
-    private inner class GuardObserver(
-        val context: Context,
-        private val loader: ClassLoader,
-        val target: Array<Any>,
-        @Volatile var blockedEpoch: Long,
-        private val isHotReload: Boolean,
-    ) : ContentObserver(main) {
-        override fun onChange(selfChange: Boolean) {
-            if (guardObserver === this) runGuardTask { checkForReset() }
-        }
-
-        fun checkForReset(): Boolean {
-            val nextNonce = queryResetNonce(context)
-            if (guardObserver !== this || hotReloadGate.isRetired) return true
-            if (nextNonce <= 0L || nextNonce == blockedEpoch) return false
-            main.post {
-                if (guardObserver !== this || nextNonce == blockedEpoch) return@post
-                // 同じ通知が複数届いても、新しい世代を使って試行するのは一度だけにする。
-                blockedEpoch = nextNonce
-                installGuardedActivity(context, loader, target, isHotReload, prefetchedResetEpoch = nextNonce)
-            }
-            return true
         }
     }
 
@@ -329,15 +299,16 @@ class HookEntry : XposedModule() {
             val resume = lifecycle("onResume")
             val pause = lifecycle("onPause")
             val destroy = lifecycle("onDestroy")
-            transaction.addHook(
-                hook(create).setId("service-panel-create").intercept { chain ->
-                    hotReloadGate.invoke(chain) {
-                        val result = chain.proceed()
-                        PanelController.created(chain.getThisObject() as Activity)
-                        result
-                    }
-                },
+            val deopt = AutoDeoptSession(
+                module = this,
+                loader = loader,
+                moduleInfo = runCatching { moduleApplicationInfo }.getOrNull(),
+                moduleVersion = BuildConfig.VERSION_CODE,
+                feature = "service_panel_activity",
+                logTag = TAG,
+                cacheStore = FileDeoptCacheStore(context.createDeviceProtectedStorageContext().codeCacheDir),
             )
+            transaction.addCleanup { deopt.retire() }
             transaction.addHook(
                 hook(resume).setId("service-panel-resume").intercept { chain ->
                     hotReloadGate.invoke(chain) {
@@ -364,16 +335,16 @@ class HookEntry : XposedModule() {
                     }
                 },
             )
-            val deopt = AutoDeoptSession(
-                module = this,
-                loader = loader,
-                moduleInfo = runCatching { moduleApplicationInfo }.getOrNull(),
-                moduleVersion = BuildConfig.VERSION_CODE,
-                feature = "service_panel_activity",
-                logTag = TAG,
-                cacheStore = FileDeoptCacheStore(context.createDeviceProtectedStorageContext().codeCacheDir),
+            // 登録中に画面が開いても復帰と破棄を取りこぼさないよう、作成通知は最後に有効にする。
+            transaction.addHook(
+                hook(create).setId("service-panel-create").intercept { chain ->
+                    hotReloadGate.invoke(chain) {
+                        val result = chain.proceed()
+                        PanelController.created(chain.getThisObject() as Activity, latestNonce)
+                        result
+                    }
+                },
             )
-            transaction.addCleanup { deopt.retire() }
             deopt.recordAll(listOf(create, resume, pause, destroy))
             runCatching { deopt.deoptimizeClassesSync(activity) }
             runCatching { deopt.scheduleCallGraph(context) }

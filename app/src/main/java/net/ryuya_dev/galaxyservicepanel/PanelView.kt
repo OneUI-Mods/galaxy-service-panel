@@ -3,59 +3,82 @@ package net.ryuya_dev.galaxyservicepanel
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.DialogInterface
-import android.content.DialogInterface.OnClickListener
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
-import android.widget.AdapterView.OnItemClickListener
-import android.widget.AdapterView.OnItemLongClickListener
 import android.widget.BaseAdapter
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.shape.ShapeAppearanceModel
 import com.google.android.material.tabs.TabLayout
-import com.google.android.material.tabs.TabLayout.OnTabSelectedListener
-import com.google.android.material.tabs.TabLayout.Tab
 import com.google.android.material.textview.MaterialTextView
 import java.util.function.Consumer
 import java.util.function.IntConsumer
 import java.util.regex.Pattern
-import kotlin.jvm.JvmStatic
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.round
+import net.ryuya_dev.galaxyservicepanel.DiagnosticDocument.Row
 
-/* The same presentation is used by the live hook and the explicitly labelled sample preview. */
-class PanelView(context: Context, selected: IntConsumer, failed: Consumer<Throwable?>) :
-    LinearLayout(context) {
-    private val list: ListView
-    private val adapter: PanelView.Rows = Rows()
-    private val summary: MaterialTextView
-    private val note: MaterialTextView
-    private val selected: IntConsumer
-    private val failed: Consumer<Throwable?>
-    private var rows: MutableList<DiagnosticDocument.Row?>? =
-        java.util.List.of<DiagnosticDocument.Row?>()
-    private var original: Boolean = false
-    private var font: Int = 14
+/** データ変更の直前に一覧が保持した古い位置でも、安全に参照できる表示モデル。 */
+internal class PanelRows {
     private var sourceLines: List<String?>? = null
+    var items: List<Row> = emptyList()
+        private set
+    var font = 14
+        private set
+
+    fun getItem(position: Int): Row? = items.getOrNull(position)
+
+    fun getItemId(position: Int): Long =
+        getItem(position)?.sourceIndex?.toLong() ?: AdapterView.INVALID_ROW_ID
+
+    fun update(lines: List<String?>, textSize: Int): Boolean {
+        val nextFont = textSize.coerceIn(12, 20)
+        if (sourceLines != lines) {
+            // 設定画面などから渡された可変リストの後続変更を切り離す。
+            val copy = lines.toList()
+            items = DiagnosticDocument.parse(copy)
+            sourceLines = copy
+        } else if (font == nextFont) {
+            return false
+        }
+        font = nextFont
+        return true
+    }
+}
+
+/** 実機表示と設定画面のプレビューで同じ診断行を使う。 */
+class PanelView(
+    context: Context,
+    private val selected: IntConsumer,
+    private val failed: Consumer<Throwable?>,
+) : LinearLayout(context) {
+    private val rows = PanelRows()
+    private val adapter = Rows()
+    private val list = ListView(context)
+    private val primary = color(androidx.appcompat.R.attr.colorPrimary)
+    private val foregroundColor = color(com.google.android.material.R.attr.colorOnSurface)
+    private val secondary = color(com.google.android.material.R.attr.colorOnSurfaceVariant)
+    private val backgroundTint = ColorStateList.valueOf(color(com.google.android.material.R.attr.colorSurfaceContainerLow))
+    private val shapes = arrayOfNulls<ShapeAppearanceModel>(4)
+    private val summary = text(context.getString(R.string.waiting_data), 20, true)
+    private val note = text(context.getString(R.string.live_values), 12, false)
+    private var original = false
+    private var dialog: AlertDialog? = null
 
     init {
-        this.selected = selected
-        this.failed = failed
-        setOrientation(LinearLayout.VERTICAL)
+        orientation = VERTICAL
         setBackgroundColor(color(com.google.android.material.R.attr.colorSurface))
-        summary = text(context.getString(R.string.waiting_data), 20, true)
         summary.setPadding(dp(24), dp(18), dp(24), dp(4))
         addView(summary)
-        note = text(context.getString(R.string.live_values), 12, false)
-        note.setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
+        note.setTextColor(secondary)
         note.setPadding(dp(24), 0, dp(24), dp(14))
         addView(note)
         val tabs = TabLayout(context)
@@ -63,273 +86,287 @@ class PanelView(context: Context, selected: IntConsumer, failed: Consumer<Throwa
         tabs.addTab(tabs.newTab().setText(R.string.formatted))
         tabs.addTab(tabs.newTab().setText(R.string.original_text))
         tabs.addOnTabSelectedListener(
-            object : OnTabSelectedListener {
-                override fun onTabSelected(tab: Tab) {
-                    original = tab.getPosition() == 1
+            object : TabLayout.OnTabSelectedListener {
+                override fun onTabSelected(tab: TabLayout.Tab) {
+                    list.cancelLongPress()
+                    original = tab.position == 1
                     adapter.notifyDataSetChanged()
                 }
-
-                override fun onTabUnselected(tab: Tab?) {}
-
-                override fun onTabReselected(tab: Tab?) {}
+                override fun onTabUnselected(tab: TabLayout.Tab?) {}
+                override fun onTabReselected(tab: TabLayout.Tab?) {}
             },
         )
-        addView(tabs, android.widget.LinearLayout.LayoutParams(-1, -2))
-        list = ListView(context)
-        list.setId(R.id.panel_list)
-        list.setDivider(null)
+        addView(tabs, LayoutParams(-1, -2))
+        list.id = R.id.panel_list
+        list.divider = null
         list.setPadding(dp(16), dp(12), dp(16), dp(24))
-        list.setClipToPadding(false)
-        list.setAdapter(adapter)
-        list.setOnItemClickListener(
-            OnItemClickListener { parent: AdapterView<*>?, view: View?, position: Int, id: Long ->
-                if (position < rows!!.size && !rows!!.get(position)!!.menuKey!!.isEmpty())
-                    selected.accept(rows!!.get(position)!!.sourceIndex)
-            },
-        )
-        list.setOnItemLongClickListener(
-            OnItemLongClickListener { parent: AdapterView<*>?, view: View?, position: Int, id: Long
-                ->
-                if (position >= rows!!.size) return@OnItemLongClickListener false
-                try {
-                    val row = rows!!.get(position)
-                    MaterialAlertDialogBuilder(context)
-                        .setTitle(context.getString(R.string.source_line, row!!.sourceIndex + 1))
-                        .setMessage(row!!.raw)
-                        .setPositiveButton(
-                            R.string.copy,
-                            OnClickListener { dialog: DialogInterface?, which: Int ->
-                                context
-                                    .getSystemService<ClipboardManager?>(
-                                        ClipboardManager::class.java,
-                                    )
-                                    ?.setPrimaryClip(
-                                        ClipData.newPlainText("Service Mode", row!!.raw),
-                                    )
-                            },
-                        )
-                        .setNegativeButton(R.string.close, null)
-                        .show()
-                } catch (error: Throwable) {
-                    failed.accept(error)
-                }
-                true
-            },
-        )
-        addView(list, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+        list.clipToPadding = false
+        list.adapter = adapter
+        list.setOnItemClickListener { _, _, position, id ->
+            val row = rows.getItem(position) ?: return@setOnItemClickListener
+            if (row.sourceIndex.toLong() == id && row.menuKey.isNotEmpty()) selected.accept(row.sourceIndex)
+        }
+        list.setOnItemLongClickListener { _, _, position, id ->
+            val row = rows.getItem(position) ?: return@setOnItemLongClickListener false
+            if (row.sourceIndex.toLong() != id || !isAttachedToWindow) return@setOnItemLongClickListener false
+            try {
+                dismissDialog()
+                dialog = MaterialAlertDialogBuilder(context)
+                    .setTitle(context.getString(R.string.source_line, row.sourceIndex + 1))
+                    .setMessage(row.raw)
+                    .setPositiveButton(R.string.copy) { _, _ ->
+                        runCatching {
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("Service Mode", row.raw))
+                        }.onFailure { failed.accept(it) }
+                    }
+                    .setNegativeButton(R.string.close, null)
+                    .setOnDismissListener { if (dialog === it) dialog = null }
+                    .show()
+            } catch (error: Throwable) {
+                failed.accept(error)
+            }
+            true
+        }
+        addView(list, LayoutParams(-1, 0, 1f))
+    }
+
+    internal fun dismissDialog() {
+        list.cancelLongPress()
+        val current = dialog ?: return
+        dialog = null
+        try {
+            current.dismiss()
+        } catch (_: IllegalArgumentException) {
+            // 既にウィンドウが破棄された場合は参照の解放だけで完了する。
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        dismissDialog()
+        super.onDetachedFromWindow()
     }
 
     fun sampleMode() {
         note.setText(R.string.preview_note)
     }
 
-    fun update(source: MutableList<String?>?, textSize: Int) {
-        val lines = source!!
-        val nextFont = max(12, min(20, textSize))
-        if (sourceLines == lines && font == nextFont) return
-        val next = DiagnosticDocument.parse(lines)
-        // The native adapter may reuse a mutable list; retain a value snapshot, not that list.
-        sourceLines = lines.toList()
-        if (rows == next && font == nextFont) return
-        val first = list.getFirstVisiblePosition()
-        val anchor: Int = if (first < rows!!.size) rows!!.get(first)!!.sourceIndex else -1
-        val offset: Int = if (list.getChildCount() == 0) 0 else list.getChildAt(0).getTop()
-        val shapeChanged: Boolean = rows!!.size != next!!.size
-        rows = next
-        font = nextFont
-        val status = DiagnosticDocument.summary(rows!!)
-        summary.setText(
-            if (status!!.isEmpty())
-                getContext()
-                    .getString(
-                        if (rows!!.isEmpty()) R.string.waiting_data
-                        else if (rows!!.get(0)!!.section === DiagnosticDocument.Section.SELECTION)
-                            R.string.selection
-                        else R.string.preview_title,
-                    )
-            else status,
-        )
-        adapter.notifyDataSetChanged()
-        if (shapeChanged && anchor >= 0)
-            for (i in rows!!.indices) if (rows!!.get(i)!!.sourceIndex == anchor) {
-                list.setSelectionFromTop(i, offset)
-                break
+    fun update(source: List<String?>, textSize: Int) {
+        val previous = rows.items
+        if (!rows.update(source, textSize)) return
+        val next = rows.items
+        val shapeChanged = previous !== next && (previous.size != next.size || previous.indices.any {
+            val old = previous[it]
+            val new = next[it]
+            old.sourceIndex != new.sourceIndex || old.section != new.section ||
+                old.menuKey != new.menuKey || old.values.size != new.values.size ||
+                (old.menuKey.isNotEmpty() && old.raw != new.raw)
+        })
+        val anchor = previous.getOrNull(list.firstVisiblePosition)?.sourceIndex
+        val offset = list.getChildAt(0)?.let { it.top - list.paddingTop } ?: 0
+        if (shapeChanged) list.cancelLongPress()
+        if (previous !== next) {
+            val title = DiagnosticDocument.summary(next).ifEmpty {
+                context.getString(when (next.firstOrNull()?.section) {
+                    null -> R.string.waiting_data
+                    DiagnosticDocument.Section.SELECTION -> R.string.selection
+                    else -> R.string.preview_title
+                })
             }
+            if (title != summary.text) summary.text = title
+        }
+        adapter.notifyDataSetChanged()
+        if (shapeChanged && anchor != null) {
+            val index = next.indexOfFirst { it.sourceIndex == anchor }
+            if (index >= 0) list.setSelectionFromTop(index, offset)
+        }
+    }
+
+    private enum class RowType { SOURCE, MENU, TEXT, METRICS, PAIR }
+
+    private fun typeOf(row: Row): RowType = when {
+        original -> RowType.SOURCE
+        row.menuKey.isNotEmpty() -> RowType.MENU
+        row.values.isEmpty() -> RowType.TEXT
+        row.values.size > 1 -> RowType.METRICS
+        else -> RowType.PAIR
     }
 
     private inner class Rows : BaseAdapter() {
-        override fun getCount(): Int {
-            return rows!!.size
-        }
-
-        override fun getItem(position: Int): Any? {
-            return rows!!.get(position)
-        }
-
-        override fun getItemId(position: Int): Long {
-            return rows!!.get(position)!!.sourceIndex.toLong()
-        }
-
-        override fun hasStableIds(): Boolean {
-            return true
-        }
-
-        override fun areAllItemsEnabled(): Boolean {
-            return true
-        }
+        override fun getCount() = rows.items.size
+        override fun getItem(position: Int) = rows.getItem(position)
+        override fun getItemId(position: Int) = rows.getItemId(position)
+        override fun hasStableIds() = true
+        override fun getViewTypeCount() = RowType.entries.size
+        override fun getItemViewType(position: Int) =
+            getItem(position)?.let { typeOf(it).ordinal } ?: AdapterView.ITEM_VIEW_TYPE_IGNORE
 
         override fun getView(position: Int, recycled: View?, parent: ViewGroup?): View {
-            try {
-                return rowView(position)
+            val row = getItem(position) ?: return View(context)
+            return try {
+                val type = typeOf(row)
+                val holder = (recycled?.tag as? ViewHolder)?.takeIf { it.type == type } ?: ViewHolder(type)
+                holder.bind(row, position)
+                holder.root
             } catch (error: Throwable) {
-                // A render exception must not escape into the phone process layout traversal.
+                // 電話プロセスのレイアウト処理へ描画例外を伝播させない。
                 failed.accept(error)
-                val fallback = TextView(getContext())
-                fallback.setText(rows!!.get(position)!!.raw)
-                return fallback
+                TextView(context).apply { text = row.raw }
             }
         }
     }
 
-    private fun rowView(position: Int): View {
-        val row = rows!!.get(position)
-        val start: Boolean = position == 0 || rows!!.get(position - 1)!!.section !== row!!.section
-        val end: Boolean =
-            position == rows!!.size - 1 || rows!!.get(position + 1)!!.section !== row!!.section
-        val result = vertical()
-        if (start && !original) {
-            val heading =
-                text(getContext().getString(PanelView.sectionTitle(row!!.section!!)), 12, true)
-            heading.setTextColor(color(androidx.appcompat.R.attr.colorPrimary))
-            heading.setPadding(dp(8), dp(if (position == 0) 4 else 20), dp(8), dp(10))
-            result.addView(heading)
-        }
-        val card = MaterialCardView(getContext())
-        card.setCardElevation(0f)
-        card.setStrokeWidth(0)
-        card.setCardBackgroundColor(
-            color(com.google.android.material.R.attr.colorSurfaceContainerLow),
-        )
-        val top = (if (start || original) dp(20) else 0).toFloat()
-        val bottom = (if (end || original) dp(20) else 0).toFloat()
-        card.setShapeAppearanceModel(
-            card
-                .getShapeAppearanceModel()
-                .toBuilder()
-                .setTopLeftCornerSize(top)
-                .setTopRightCornerSize(top)
-                .setBottomLeftCornerSize(bottom)
-                .setBottomRightCornerSize(bottom)
-                .build(),
-        )
-        val body = vertical()
-        body.setPadding(dp(20), dp(14), dp(20), dp(14))
-        if (original) {
-            val source =
-                text(getContext().getString(R.string.source_line, row!!.sourceIndex + 1), 11, false)
-            source.setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-            body.addView(source)
-            val raw = text(row!!.raw, font, false)
-            raw.setTypeface(Typeface.MONOSPACE)
-            raw.setPadding(0, dp(4), 0, 0)
-            body.addView(raw)
-        } else if (!row!!.menuKey!!.isEmpty()) {
-            val menu = LinearLayout(getContext())
-            menu.setGravity(Gravity.CENTER_VERTICAL)
-            val number = text(row!!.menuKey, 18, true)
-            number.setTextColor(color(androidx.appcompat.R.attr.colorPrimary))
-            menu.addView(number, android.widget.LinearLayout.LayoutParams(dp(40), -2))
-            val label = text(menuTitle(row!!.text), font + 2, true)
-            menu.addView(label, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
-            menu.addView(text("›", 24, false))
-            body.setMinimumHeight(dp(68))
-            body.setGravity(Gravity.CENTER_VERTICAL)
-            body.addView(menu)
-        } else if (row!!.values!!.isEmpty()) {
-            body.addView(
-                text(
-                    if (row!!.text.equals("BASIC INFORMATION"))
-                        getContext().getString(R.string.basic_info)
-                    else row!!.text,
-                    font,
-                    false,
-                ),
-            )
-        } else if (row!!.values.size > 1) {
-            val metrics = LinearLayout(getContext())
-            for (value in row!!.values!!) {
-                val cell = vertical()
-                val name = text(value!!.label, 11, false)
-                name.setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                cell.addView(name)
-                val amount = text(value!!.text!!.replaceFirst(",\\s*$", ""), font + 2, true)
-                amount.setPadding(0, dp(3), dp(6), 0)
-                amount.setFontFeatureSettings("tnum")
-                cell.addView(amount)
-                metrics.addView(cell, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
+    /** 背景の Drawable は各カードが保持し、行の再利用時は角丸の組み合わせだけを切り替える。 */
+    private inner class ViewHolder(val type: RowType) {
+        val root = vertical()
+        private val heading = text("", 12, true)
+        private val card = MaterialCardView(context)
+        private val body = vertical()
+        private val labels = mutableListOf<MaterialTextView>()
+        private val amounts = mutableListOf<MaterialTextView>()
+        private var shapeIndex = -1
+
+        init {
+            root.tag = this
+            heading.setTextColor(primary)
+            root.addView(heading)
+            card.cardElevation = 0f
+            card.strokeWidth = 0
+            card.setCardBackgroundColor(backgroundTint)
+            body.setPadding(dp(20), dp(14), dp(20), dp(14))
+            if (type == RowType.MENU || type == RowType.METRICS || type == RowType.PAIR) {
+                body.orientation = HORIZONTAL
+                body.gravity = Gravity.CENTER_VERTICAL
             }
-            body.addView(metrics)
-        } else {
-            val value = row!!.values!!.get(0)
-            val pair = LinearLayout(getContext())
-            pair.setGravity(Gravity.CENTER_VERTICAL)
-            val label = text(value!!.label, font - 1, false)
-            label.setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-            label.setPadding(0, 0, dp(12), 0)
-            pair.addView(label, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
-            val amount = text(value!!.text, font, true)
-            amount.setFontFeatureSettings("tnum")
-            amount.setGravity(Gravity.END)
-            pair.addView(amount, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
-            body.addView(pair)
+            when (type) {
+                RowType.SOURCE -> {
+                    body.addView(label(11))
+                    body.addView(amount(false).apply {
+                        typeface = Typeface.MONOSPACE
+                        setPadding(0, dp(4), 0, 0)
+                    })
+                }
+                RowType.MENU -> {
+                    body.minimumHeight = dp(68)
+                    body.addView(label(18, true), LayoutParams(dp(40), -2))
+                    body.addView(amount(true), LayoutParams(0, -2, 1f))
+                    body.addView(text("›", 24, false))
+                }
+                RowType.TEXT -> body.addView(amount(false))
+                RowType.PAIR -> {
+                    body.addView(label(13).apply { setPadding(0, 0, dp(12), 0) }, LayoutParams(0, -2, 1f))
+                    body.addView(amount(true).apply {
+                        fontFeatureSettings = "tnum"
+                        gravity = Gravity.END
+                    }, LayoutParams(0, -2, 1f))
+                }
+                RowType.METRICS -> Unit
+            }
+            card.addView(body, FrameLayout.LayoutParams(-1, -2))
+            root.addView(card, LayoutParams(-1, -2).apply {
+                bottomMargin = dp(if (type == RowType.SOURCE) 8 else 1)
+            })
         }
-        card.addView(body, android.widget.FrameLayout.LayoutParams(-1, -2))
-        val size = android.widget.LinearLayout.LayoutParams(-1, -2)
-        size.bottomMargin = dp(if (original) 8 else 1)
-        result.addView(card, size)
-        return result
+
+        private fun label(size: Int, strong: Boolean = false) = text("", size, strong).also {
+            it.setTextColor(if (strong) primary else secondary)
+            labels.add(it)
+        }
+
+        private fun amount(strong: Boolean) = text("", rows.font, strong).also { amounts.add(it) }
+
+        fun bind(row: Row, position: Int) {
+            val start = original || rows.getItem(position - 1)?.section != row.section
+            val end = original || rows.getItem(position + 1)?.section != row.section
+            heading.visibility = if (start && !original) VISIBLE else GONE
+            if (heading.visibility == VISIBLE) {
+                heading.setText(sectionTitle(row.section))
+                heading.setPadding(dp(8), dp(if (position == 0) 4 else 20), dp(8), dp(10))
+            }
+            val index = (if (start) 1 else 0) + (if (end) 2 else 0)
+            if (index != shapeIndex) {
+                val top = if (start) dp(20).toFloat() else 0f
+                val bottom = if (end) dp(20).toFloat() else 0f
+                card.shapeAppearanceModel = shapes[index] ?: card.shapeAppearanceModel.toBuilder()
+                    .setTopLeftCornerSize(top).setTopRightCornerSize(top)
+                    .setBottomLeftCornerSize(bottom).setBottomRightCornerSize(bottom)
+                    .build().also { shapes[index] = it }
+                shapeIndex = index
+            }
+            val font = rows.font
+            when (type) {
+                RowType.SOURCE -> {
+                    labels[0].text = context.getString(R.string.source_line, row.sourceIndex + 1)
+                    amounts[0].bindText(row.raw, font)
+                }
+                RowType.MENU -> {
+                    labels[0].text = row.menuKey
+                    val matcher = SIM_INFO.matcher(row.text)
+                    val title = if (matcher.matches()) context.getString(R.string.sim_info, matcher.group(1))
+                        else row.text
+                    amounts[0].bindText(title, font + 2)
+                }
+                RowType.TEXT -> {
+                    val title = if (row.text == "BASIC INFORMATION") context.getString(R.string.basic_info)
+                        else row.text
+                    amounts[0].bindText(title, font)
+                }
+                RowType.PAIR -> {
+                    val value = row.values.single()
+                    labels[0].bindText(value.label, font - 1)
+                    amounts[0].bindText(value.displayText, font)
+                }
+                RowType.METRICS -> {
+                    while (body.childCount < row.values.size) {
+                        val cell = vertical()
+                        cell.addView(label(11))
+                        cell.addView(amount(true).apply {
+                            setPadding(0, dp(3), dp(6), 0)
+                            fontFeatureSettings = "tnum"
+                        })
+                        body.addView(cell, LayoutParams(0, -2, 1f))
+                    }
+                    for (i in 0 until body.childCount) {
+                        val value = row.values.getOrNull(i)
+                        body.getChildAt(i).visibility = if (value == null) GONE else VISIBLE
+                        if (value != null) {
+                            labels[i].text = value.label
+                            amounts[i].bindText(value.displayText, font + 2)
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    private fun menuTitle(text: String?): String? {
-        val matcher = Pattern.compile("SIM([0-9]+) INFORMATION").matcher(text)
-        return if (matcher.matches()) getContext().getString(R.string.sim_info, matcher.group(1))
-        else text
+    private fun MaterialTextView.bindText(value: String, sp: Int) {
+        if (text != value) text = value
+        textSize = sp.toFloat()
     }
 
-    private fun vertical(): LinearLayout {
-        val result = LinearLayout(getContext())
-        result.setOrientation(LinearLayout.VERTICAL)
-        return result
+    private fun vertical() = LinearLayout(context).apply { orientation = VERTICAL }
+
+    private fun text(value: String, sp: Int, strong: Boolean) = MaterialTextView(context).apply {
+        text = value
+        textSize = sp.toFloat()
+        setTextColor(foregroundColor)
+        if (strong) typeface = MEDIUM
+        setLineSpacing(dp(2).toFloat(), 1f)
     }
 
-    private fun text(value: String?, sp: Int, strong: Boolean): MaterialTextView {
-        val view = MaterialTextView(getContext())
-        view.setText(value)
-        view.setTextSize(sp.toFloat())
-        view.setTextColor(color(com.google.android.material.R.attr.colorOnSurface))
-        if (strong) view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
-        view.setLineSpacing(dp(2).toFloat(), 1f)
-        return view
-    }
-
-    private fun color(attr: Int): Int {
-        return MaterialColors.getColor(this, attr)
-    }
-
-    private fun dp(value: Int): Int {
-        return Math.round(value * getResources().getDisplayMetrics().density)
-    }
+    private fun color(attr: Int) = MaterialColors.getColor(this, attr)
+    private fun dp(value: Int) = Math.round(value * resources.displayMetrics.density)
 
     companion object {
-        @JvmStatic
-        private fun sectionTitle(section: DiagnosticDocument.Section): Int {
-            return when (section) {
-                DiagnosticDocument.Section.SELECTION -> R.string.selection
-                DiagnosticDocument.Section.CONNECTION -> R.string.connection
-                DiagnosticDocument.Section.LTE -> R.string.lte
-                DiagnosticDocument.Section.NR -> R.string.nr
-                DiagnosticDocument.Section.DETAILS -> R.string.details
-            }
+        private val SIM_INFO = Pattern.compile("SIM([0-9]+) INFORMATION")
+        private val MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+
+        private fun sectionTitle(section: DiagnosticDocument.Section) = when (section) {
+            DiagnosticDocument.Section.SELECTION -> R.string.selection
+            DiagnosticDocument.Section.CONNECTION -> R.string.connection
+            DiagnosticDocument.Section.LTE -> R.string.lte
+            DiagnosticDocument.Section.NR -> R.string.nr
+            DiagnosticDocument.Section.DETAILS -> R.string.details
         }
     }
 }

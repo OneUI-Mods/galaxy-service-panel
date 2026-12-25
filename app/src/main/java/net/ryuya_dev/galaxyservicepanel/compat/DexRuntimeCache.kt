@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Bundle
+import net.ryuya_dev.galaxyservicepanel.BackgroundExecutors
 import org.luckypray.dexkit.DexKitBridge
 
 /**
@@ -62,26 +63,23 @@ object DexRuntimeCache {
             if (token == null) {
                 GenerationStore.decode(checkNotNull(start.getByteArray("snapshot")))
             } else {
-                val explored =
-                    try {
-                        DexKitNative.load()
-                        DexKitBridge.create(apk).use { bridge ->
-                            bridge.setThreadNum(2)
-                            GenerationStore.Result("ready", block(bridge))
-                        }
-                    } catch (_: Exception) {
-                        GenerationStore.Result("failed")
-                    } catch (_: LinkageError) {
-                        // 一時的なネイティブロード失敗は永久固定せず、クレームを解放して次回回復可能にする。
-                        request.putString("token", token)
-                        runCatching {
-                            callUnstable(context, uri, "feature_release", context.packageName, request)
-                        }
-                        throw IllegalStateException("Discovery unavailable for this version: native-unavailable")
+                val explored = GenerationStore.discover {
+                    DexKitNative.load()
+                    DexKitBridge.create(apk).use { bridge ->
+                        bridge.setThreadNum(2)
+                        block(bridge)
                     }
+                }
+                request.putString("token", token)
+                if (explored.transient) {
+                    // 一時障害時は完了結果を書かず、同じ世代で再試行できるようにする。
+                    BackgroundExecutors.recover({}) {
+                        callUnstable(context, uri, "feature_release", context.packageName, request)
+                    }
+                    error("Discovery unavailable for this version: ${explored.state}")
+                }
                 val bytes = GenerationStore.encode(explored)
                 check(bytes.size <= 512 * 1024) { "Feature result too large" }
-                request.putString("token", token)
                 request.putByteArray("snapshot", bytes)
                 val saved =
                     callUnstable(

@@ -21,22 +21,28 @@ class GenerationStore(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     /** キャッシュに保存される探索結果。 */
-    data class Result(val state: String, val bindings: Map<String, String?> = emptyMap())
+    data class Result(val state: String, val bindings: Map<String, String?> = emptyMap()) {
+        val transient: Boolean get() = state == "native-unavailable" || state == "io-unavailable"
+    }
 
     /** 既存の完了済みキャッシュのみを読み取る。未完了や一時失敗は null を返す。 */
     fun readExisting(generation: String): Result? {
         val file = File(directory, digest(generation) + ".bin")
         if (!file.exists()) return null
-        val result = read(file)
-        if (result.state == "native-unavailable") return null
+        val result = try {
+            read(file)
+        } catch (_: IOException) {
+            return null
+        }
+        if (result.transient) return null
         if (result.state == "interrupted" && retryAttempts(result) < MAX_RETRY_ATTEMPTS) return null
         return if (result.state == "interrupted") Result("interrupted") else result
     }
 
     private fun <T> locked(generation: String, block: (File) -> T): T {
         // 他プロセスが同時にディレクトリを作成した場合に mkdirs が false を返すことがあるため再確認する。
-        check(directory.isDirectory || directory.mkdirs() || directory.isDirectory) {
-            "Cache directory unavailable"
+        if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
+            throw IOException("Cache directory unavailable")
         }
         val key = digest(generation)
         return synchronized(
@@ -58,6 +64,15 @@ class GenerationStore(
      * `LinkageError` 発生時は結果を永久固定せず、次回の再試行を許容する。
      */
     fun readOrExplore(generation: String, explore: () -> Map<String, String?>): Result =
+        try {
+            exploreLocked(generation, explore)
+        } catch (_: IOException) {
+            Result("io-unavailable")
+        } catch (_: SecurityException) {
+            Result("io-unavailable")
+        }
+
+    private fun exploreLocked(generation: String, explore: () -> Map<String, String?>): Result =
         locked(generation) { file ->
             var attempts = 0
             if (file.exists()) {
@@ -86,18 +101,15 @@ class GenerationStore(
                     ),
                 ),
             )
-            val result =
-                try {
-                    Result("ready", explore())
-                } catch (_: Exception) {
-                    Result("failed")
-                } catch (_: LinkageError) {
-                    // 一時的なネイティブロード失敗は永久固定せず、マーカーを削除して回復可能にする。
-                    file.delete()
-                    return@locked Result("native-unavailable")
-                }
-            write(file, result)
-            result
+            try {
+                val result = discover(explore)
+                if (result.transient) file.delete() else write(file, result)
+                result
+            } catch (error: Exception) {
+                // 保存失敗を連続したプロセス異常終了として数えない。
+                file.delete()
+                throw error
+            }
         }
 
     /** ホストプロセス側での探索開始時に発行するクレーム結果。 */
@@ -218,27 +230,34 @@ class GenerationStore(
     private fun retryAttempts(result: Result): Int =
         result.bindings[KEY_ATTEMPTS]?.toIntOrNull()?.coerceAtLeast(1) ?: 1
 
-    private fun read(file: File): Result =
-        try {
-            check(file.length() <= MAX_BYTES)
-            decode(file.readBytes())
+    private fun read(file: File): Result {
+        if (file.length() > MAX_BYTES) return Result("corrupt")
+        // 読み出し自体の失敗は破損扱いにせず、呼び出し側で再試行する。
+        val bytes = file.readBytes()
+        return try {
+            decode(bytes)
         } catch (_: Exception) {
             Result("corrupt")
         }
+    }
 
     private fun write(file: File, result: Result) {
         val bytes = encode(result)
         val pending = File(file.parentFile, file.name + ".tmp")
-        FileOutputStream(pending).use { out ->
-            out.write(bytes)
-            out.fd.sync()
+        try {
+            FileOutputStream(pending).use { out ->
+                out.write(bytes)
+                out.fd.sync()
+            }
+            Files.move(
+                pending.toPath(),
+                file.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } finally {
+            if (pending.isFile) pending.delete()
         }
-        Files.move(
-            pending.toPath(),
-            file.toPath(),
-            StandardCopyOption.REPLACE_EXISTING,
-            StandardCopyOption.ATOMIC_MOVE,
-        )
     }
 
     companion object {
@@ -250,6 +269,20 @@ class GenerationStore(
         private const val KEY_CLAIM = "claim"
         private const val KEY_ATTEMPTS = "attempts"
         private const val KEY_CLAIMED_AT = "claimedAt"
+
+        /** プロバイダ内とホスト側の探索で、一時障害と確定した失敗を同じ基準で区別する。 */
+        internal fun discover(explore: () -> Map<String, String?>): Result =
+            try {
+                Result("ready", explore())
+            } catch (_: LinkageError) {
+                Result("native-unavailable")
+            } catch (error: Exception) {
+                when (error) {
+                    is IOException, is UncheckedIOException, is SecurityException -> Result("io-unavailable")
+                    is InterruptedException -> throw error
+                    else -> Result("failed")
+                }
+            }
 
         fun digest(value: String): String {
             val bytes =

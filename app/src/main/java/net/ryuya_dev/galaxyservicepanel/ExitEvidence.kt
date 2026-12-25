@@ -4,10 +4,7 @@ package net.ryuya_dev.galaxyservicepanel
  * `ApplicationExitInfo` から抽出した終了証跡の判定モデル。
  *
  * JVM ユニットテストから直接検証できるよう Android 定数に依存しない設計としている。
- * - プロセス名はハードコードせず、実行時プロセス名 ([expectedProcess]) と一致比較する。
- * - Java クラッシュ (`CRASH`) でスタックトレースが取得できた場合は、本モジュールまたは
- *   ServiceMode 画面の関与があるときのみ計上し、無関係なテレフォニー/RIL クラッシュの誤カウントを防ぐ。
- * - トレース取得不可なクラッシュやネイティブクラッシュ等はフォアグラウンドかつ `armedSince` 以降のみ計上する。
+ * Java クラッシュに付くトレースは過去の ANR の可能性があり、計上可否には使わない。
  */
 data class ExitEvidence(
     val pid: Int,
@@ -47,13 +44,7 @@ data class ExitEvidence(
             return false
         }
         return when (reason) {
-            Reason.CRASH -> {
-                if (!trace.isNullOrBlank()) {
-                    hasRelevantTrace(trace)
-                } else {
-                    isForeground()
-                }
-            }
+            Reason.CRASH,
             Reason.NATIVE_CRASH,
             Reason.INITIALIZATION -> isForeground()
             Reason.ANR -> {
@@ -78,17 +69,5 @@ data class ExitEvidence(
 
         /** 既存呼び出し元の互換用既定プロセス名。実機では `Application.getProcessName()` を渡す。 */
         const val DEFAULT_PROCESS: String = "com.android.phone"
-
-        /** Java クラッシュのスタックトレースから本モジュールまたは ServiceMode 画面の関与を識別する文字列。 */
-        private val TRACE_MARKERS =
-            listOf(
-                ConfigProvider.PACKAGE,
-                "RilServiceModeApp",
-                "ServiceMode",
-            )
-
-        /** スタックトレースに本モジュールまたは ServiceMode 画面の関与が含まれるか判定する。 */
-        fun hasRelevantTrace(trace: String): Boolean =
-            TRACE_MARKERS.any { marker -> trace.contains(marker) }
     }
 }

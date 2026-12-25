@@ -6,7 +6,6 @@ import android.database.ContentObserver
 import android.database.DataSetObserver
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -29,13 +28,7 @@ import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.color.MaterialColors
 import java.lang.ref.WeakReference
 import java.util.ArrayList
-import java.util.List
-import java.util.Objects
 import java.util.WeakHashMap
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadFactory
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import java.util.function.Consumer
 import java.util.function.IntConsumer
 import kotlin.jvm.JvmRecord
@@ -68,19 +61,21 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
     private val config: ContentObserver
     private val render: Runnable = Runnable { this.render() }
     private val children: MutableList<Child?> = ArrayList()
-    private var snapshot: MutableList<String?>? = List.of()
+    private var snapshot: List<String> = emptyList()
+    private var renderedFont = -1
     private var root: LinearLayout? = null
     private var panel: PanelView? = null
     private var preferences: Preferences? = null
     private var destroyed: Boolean = false
     private var attached: Boolean = false
-    private var arming: Boolean = false
+    private val applyState = PanelApplyState()
+    private var dirty = true
     private var pending: Boolean = false
     private var querying: Boolean = false
     private var faulted: Boolean = false
     private var actionBarWasVisible: Boolean = false
     private var observing: Boolean = false
-    private var paused: Boolean = false
+    private var paused = true
     private var settingsGeneration: Long = 0
     private var originalBackground: Drawable? = null
     private var originalBarAppearance: Int = 0
@@ -107,6 +102,7 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
         config =
             object : ContentObserver(main) {
                 override fun onChange(self: Boolean) {
+                    applyState.settingsChanged()
                     settingsGeneration++
                     refresh()
                 }
@@ -128,21 +124,19 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
                     return@post
                 }
                 try {
+                    val previous = preferences
+                    preferences = next
+                    if (next != null && previous?.nonce != next.nonce) {
+                        faulted = false
+                        applyState.invalidate()
+                    }
                     if (next == null || !next.enabled) {
                         restore()
-                        status(host, "disabled")
+                        if (next != null) status(host, "disabled", next.nonce)
                         return@post
                     }
-                    if (preferences != null && preferences!!.nonce != next.nonce) {
-                        faulted = false
-                    }
-                    preferences = next
-                    if (faulted || paused) return@post
-                    if (!attached) {
-                        armAndAttach(next)
-                    } else {
-                        schedule()
-                    }
+                    if (previous?.font != next.font) dirty = true
+                    applyPreferences()
                 } catch (error: Throwable) {
                     fail(error)
                 }
@@ -150,25 +144,40 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
         }
     }
 
-    /** CrashGuard の `arm()` をバックグラウンドで実行し、許可された場合のみメインスレッドで UI を差し替える。 */
-    private fun armAndAttach(target: Preferences) {
-        if (arming || attached || destroyed || paused || faulted) return
-        arming = true
-        guard.armAsync(target.nonce) { allowed ->
+    private fun canApply() = !destroyed && !paused && !faulted && !querying && preferences?.enabled == true
+
+    /** 初回表示と復帰時の監視開始を同じ経路に集約する。 */
+    private fun applyPreferences() {
+        if (!canApply()) return
+        val current = preferences ?: return
+        if (applyState.armed) {
+            if (dirty) schedule()
+            return
+        }
+        val generation = applyState.begin() ?: return
+        guard.armAsync(current.nonce) { allowed ->
             main.post {
-                arming = false
-                if (destroyed || paused || faulted || attached || preferences != target) {
-                    if (allowed && !attached) guard.disarmAsync()
-                    return@post
-                }
-                if (!allowed) {
-                    faulted = true
-                    status(host, "blocked")
-                    return@post
-                }
                 try {
-                    attachUi()
-                    schedule()
+                    when (applyState.complete(generation, canApply(), allowed)) {
+                        PanelApplyState.Decision.IGNORE -> {
+                            // 設定照会中の再適用は、照会完了時に最新の設定で行う。
+                            if (allowed && querying && !destroyed && !paused) guard.disarmAsync()
+                        }
+                        PanelApplyState.Decision.RETRY -> {
+                            if (allowed) guard.disarmAsync()
+                            applyPreferences()
+                        }
+                        PanelApplyState.Decision.BLOCK -> {
+                            faulted = true
+                            restore()
+                            status(host, "blocked", current.nonce)
+                        }
+                        PanelApplyState.Decision.APPLY -> {
+                            if (!attached) attachUi()
+                            status(host, "active", current.nonce)
+                            schedule()
+                        }
+                    }
                 } catch (error: Throwable) {
                     fail(error)
                 }
@@ -195,14 +204,7 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
         toolbar.setNavigationOnClickListener(
             OnClickListener {
                 try {
-                    if (
-                        snapshot!!
-                            .stream()
-                            .filter { obj: Any? -> Objects.nonNull(obj) }
-                            .anyMatch { s: String? ->
-                                TextCompatibility.strip(s!!) == "BASIC INFORMATION"
-                            }
-                    )
+                    if (snapshot.any { TextCompatibility.strip(it) == "BASIC INFORMATION" })
                         host.finish()
                     else nativeMenu("Back")
                 } catch (error: Throwable) {
@@ -278,7 +280,6 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
         nativeAdapter.registerDataSetObserver(data)
         observing = true
         root!!.requestApplyInsets()
-        status(host, "active")
     }
 
     private fun nativeMenu(title: String?) {
@@ -288,46 +289,71 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
 
     private fun select(index: Int) {
         try {
-            if (!attached || index >= snapshot!!.size || index >= nativeAdapter.count) return
-            val current = nativeAdapter.getItem(index)
-            if (snapshot!![index] != current) {
+            if (!attached || !canApply() || !applyState.armed) return
+            val expected = snapshot.getOrNull(index) ?: return
+            val itemId = try {
+                if (index >= nativeAdapter.count || expected != nativeAdapter.getItem(index)) {
+                    schedule()
+                    return
+                }
+                nativeAdapter.getItemId(index)
+            } catch (_: IndexOutOfBoundsException) {
+                // 純正側で件数の確認直後に行が削除された場合も選択を破棄する。
                 schedule()
                 return
             }
-            nativeList.performItemClick(null, index, nativeAdapter.getItemId(index))
+            nativeList.performItemClick(null, index, itemId)
         } catch (error: Throwable) {
             fail(error)
         }
     }
 
     private fun schedule() {
-        if (destroyed || !attached || pending) return
+        if (destroyed || !attached) return
+        dirty = true
+        if (paused || faulted || !applyState.armed || pending) return
         pending = true
-        // clear/addAll/notify を 1 フレーム分まとめて 1 回の完全なスナップショットへ統合する。
+        // 連続通知をまとめ、最後の状態だけを画面へ反映する。
         main.post(render)
     }
 
     private fun render() {
         pending = false
-        if (!attached || destroyed) return
+        if (!attached || destroyed || paused || faulted || !applyState.armed) return
         try {
-            val values = ArrayList<String?>()
-            for (i in 0 until nativeAdapter.count) {
-                val value = nativeAdapter.getItem(i)
-                check(!(value != null && value !is String)) { "Unexpected native row type" }
-                values.add(if (value == null) "" else value as String?)
+            val font = preferences?.font ?: return
+            val count = nativeAdapter.count
+            // 同一内容ならコピーも省略し、最初の差分から新しい一覧を構築する。
+            var values = if (count != snapshot.size) ArrayList<String>(count) else null
+            for (index in 0 until count) {
+                val value = nativeAdapter.getItem(index) ?: ""
+                check(value is String) { "Unexpected native row type" }
+                if (values == null && snapshot.getOrNull(index) != value) {
+                    values = ArrayList<String>(count).apply { addAll(snapshot.subList(0, index)) }
+                }
+                values?.add(value)
             }
-            snapshot = List.copyOf(values)
-            panel!!.update(snapshot, preferences!!.font)
+            dirty = false
+            if (values == null && renderedFont == font) return
+            if (values != null) snapshot = values
+            panel?.update(snapshot, font)
+            renderedFont = font
         } catch (error: Throwable) {
             fail(error)
         }
     }
 
-    private fun restore() {
+    private fun suspendRendering() {
+        applyState.invalidate()
         main.removeCallbacks(render)
         pending = false
+        dirty = true
         guard.disarmAsync()
+    }
+
+    private fun restore() {
+        suspendRendering()
+        panel?.dismissDialog()
         if (!attached) return
         if (observing) {
             nativeAdapter.unregisterDataSetObserver(data)
@@ -348,7 +374,8 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
         attached = false
         panel = null
         root = null
-        snapshot = List.of()
+        snapshot = emptyList()
+        renderedFont = -1
     }
 
     private fun fail(error: Throwable) {
@@ -358,14 +385,15 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
         }
         if (faulted || destroyed) return
         faulted = true
-        val currentNonce = preferences?.nonce ?: 0L
+        applyState.invalidate()
+        val currentNonce = preferences?.nonce ?: return
         // レイアウト走査中にビュー階層を変更しないよう次ターンで復元し、失敗は CrashWindow (120秒3回) 経由で計上する。
+        guard.recordRuntimeFailureAsync(currentNonce) { blocked ->
+            status(host, if (blocked) "blocked" else "waiting", currentNonce)
+        }
         main.post {
-            try {
-                restore()
-            } catch (_: Throwable) {}
-            guard.recordRuntimeFailureAsync(currentNonce) { blocked ->
-                status(host, if (blocked) "blocked" else "waiting")
+            if (!destroyed && faulted && preferences?.nonce == currentNonce) {
+                runCatching { restore() }
             }
         }
         Log.e(
@@ -383,27 +411,16 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
         try {
             restore()
         } catch (_: Throwable) {}
-        if (!faulted) status(host, "waiting")
+        if (!faulted) preferences?.let { status(host, "waiting", it.nonce) }
     }
 
     companion object {
         private val ACTIVE: MutableMap<Activity?, WeakReference<PanelController?>?> =
             WeakHashMap()
-        private val IO =
-            ThreadPoolExecutor(
-                1,
-                1,
-                10,
-                TimeUnit.SECONDS,
-                LinkedBlockingQueue(),
-                ThreadFactory { task -> Thread(task, "ServicePanelConfig").apply { isDaemon = true } },
-            ).apply { allowCoreThreadTimeOut(true) }
+        private val IO = BackgroundExecutors.serial("ServicePanelConfig", daemon = true, idleMillis = 10_000L)
 
-        internal fun canRetire() =
-            ACTIVE.values.none { it?.get() != null } &&
-                IO.activeCount == 0 &&
-                IO.queue.isEmpty() &&
-                PhoneGuard.canRetire()
+        internal fun canRetire() = ACTIVE.values.none { it?.get() != null } &&
+            IO.canRetire() && PhoneGuard.canRetire()
 
         internal fun retire() {
             IO.shutdown()
@@ -434,7 +451,7 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
             }.getOrNull()
 
         @JvmStatic
-        fun created(activity: Activity) {
+        fun created(activity: Activity, resetEpoch: Long) {
             if ("0011" != activity.intent.getStringExtra("keyString")) return
             try {
                 val profile = HookProfile.current()
@@ -446,61 +463,33 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
                         candidate !is ListView ||
                         candidate.adapter !is ArrayAdapter<*>
                 ) {
-                    status(activity, "unsupported")
+                    status(activity, "unsupported", resetEpoch)
                     return
                 }
                 val controller =
                     PanelController(activity, candidate, candidate.adapter as ArrayAdapter<*>)
                 ACTIVE[activity] = WeakReference(controller)
-                controller.refresh()
             } catch (_: Throwable) {
-                PhoneGuard(activity).recordRuntimeFailureAsync(0L) { blocked ->
-                    status(activity, if (blocked) "blocked" else "waiting")
+                PhoneGuard(activity).recordRuntimeFailureAsync(resetEpoch) { blocked ->
+                    status(activity, if (blocked) "blocked" else "waiting", resetEpoch)
                 }
             }
         }
 
         @JvmStatic
         fun resumed(activity: Activity) {
-            val ref = ACTIVE[activity]
-            val controller: PanelController? = ref?.get()
-            if (controller != null) {
-                controller.paused = false
-                try {
-                    val currentPrefs = controller.preferences
-                    if (controller.attached && currentPrefs != null) {
-                        controller.guard.armAsync(currentPrefs.nonce) { allowed ->
-                            controller.main.post {
-                                if (controller.destroyed || controller.paused) {
-                                    if (allowed) controller.guard.disarmAsync()
-                                    return@post
-                                }
-                                if (!allowed) {
-                                    controller.restore()
-                                    controller.faulted = true
-                                    status(activity, "blocked")
-                                    return@post
-                                }
-                                status(activity, "active")
-                            }
-                        }
-                    }
-                    controller.refresh()
-                } catch (error: Throwable) {
-                    controller.fail(error)
-                }
-            }
+            val controller = ACTIVE[activity]?.get() ?: return
+            controller.paused = false
+            controller.settingsGeneration++
+            controller.refresh()
         }
 
         @JvmStatic
         fun paused(activity: Activity) {
-            val ref = ACTIVE[activity]
-            val controller: PanelController? = ref?.get()
-            if (controller != null) {
-                controller.paused = true
-                controller.guard.disarmAsync()
-                if (!controller.faulted) status(activity, "waiting")
-            }
+            val controller = ACTIVE[activity]?.get() ?: return
+            controller.paused = true
+            controller.suspendRendering()
+            if (!controller.faulted) controller.preferences?.let { status(activity, "waiting", it.nonce) }
         }
 
         @JvmStatic
@@ -511,13 +500,12 @@ private constructor(host: Activity, list: ListView, adapter: ArrayAdapter<*>) {
         }
 
         @JvmStatic
-        private fun status(context: Context, state: String?) {
+        private fun status(context: Context, state: String, nonce: Long) {
             if (IO.isShutdown) return
             runCatching {
                 IO.execute {
                     runCatching {
-                        val data = Bundle()
-                        data.putString("state", state)
+                        val data = ConfigProvider.statusData(state, nonce)
                         DexRuntimeCache.callUnstable(
                             context,
                             ConfigProvider.URI!!,

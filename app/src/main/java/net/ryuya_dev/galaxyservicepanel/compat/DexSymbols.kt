@@ -5,11 +5,13 @@ import android.database.ContentObserver
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import java.io.File
 import java.lang.reflect.Field
 import java.lang.reflect.Member
 import java.lang.reflect.Method
 import java.util.WeakHashMap
+import java.util.concurrent.RejectedExecutionException
 import net.ryuya_dev.galaxyservicepanel.BackgroundExecutors
 import net.ryuya_dev.galaxyservicepanel.BuildConfig
 
@@ -56,152 +58,127 @@ object DexSymbols {
     private data class Snapshot(val epoch: Long, val groups: List<Group>)
 
     @Volatile private var snapshot = Snapshot(0, emptyList())
-    @Volatile private var configured = false
-    @Volatile private var prepared = false
-    @Volatile private var reviewedHost = false
-    private val waiting = mutableListOf<() -> Unit>()
-    private var pendingObserver: Pair<Context, ContentObserver>? = null
+    private val owners = WeakHashMap<ClassLoader, Pair<Long, Group?>>()
     private val binderWorker =
         BackgroundExecutors.serial("DexKitSymbols", daemon = true, idleMillis = 10_000L)
+    @Volatile private var subscription: Subscription? = null
 
-    /** 登録済みの監視オブザーバを解除し、待機コールバックを破棄する。 */
-    fun detachObserver() {
-        val pair =
-            synchronized(waiting) {
-                waiting.clear()
-                pendingObserver.also { pendingObserver = null }
+    internal fun canRetire() = binderWorker.canRetire()
+
+    internal fun whileIdle(action: () -> Boolean) = binderWorker.whileIdle(action)
+
+    internal fun refresh() {
+        subscription?.request()
+    }
+
+    internal fun retire() {
+        binderWorker.shutdown()
+        subscription?.close()
+        subscription = null
+    }
+
+    /** 監視を手動解除後も維持し、検証が完了した世代ごとに一度だけ通知する。 */
+    internal fun whenPrepared(context: Context, action: (Long) -> Unit) {
+        require(context.packageName in DexKitConfig.HOSTS)
+        DexRuntimeCache.configure(context)
+        subscription?.close()
+        val next = Subscription(context, action)
+        subscription = next
+        next.request()
+    }
+
+    private class Subscription(
+        private val context: Context,
+        private val action: (Long) -> Unit,
+    ) {
+        private val uri = Uri.parse("content://${DexKitConfig.MODULE_ID}.dexkit/ready")
+        private val main = Handler(Looper.getMainLooper())
+        private val retry = Runnable { request() }
+        private var delayMillis = 1_000L
+        private var registered = false
+        private var delivered: Long? = null
+        private val observer = object : ContentObserver(main) {
+            override fun onChange(selfChange: Boolean) {
+                request()
             }
-        pair?.let { (context, observer) ->
-            runCatching { context.contentResolver.unregisterContentObserver(observer) }
         }
-    }
 
-    /** 未知のホストバージョンではメインスレッドをブロックせずに検証完了を待機する。 */
-    fun whenPrepared(context: Context, requireProof: Boolean = false, action: () -> Unit) {
-        configure(context)
-        if (context.packageName !in DexKitConfig.HOSTS) {
-            action()
-            return
-        }
-        synchronized(waiting) {
-            if (!prepared && (requireProof || !reviewedHost)) {
-                waiting += action
-                return
-            }
-        }
-        action()
-    }
-
-    /**
-     * 記録済み契約がすべて成立した場合にのみ、完全一致バージョンゲートを解除する。
-     */
-    fun provenTarget(loader: ClassLoader?): Boolean {
-        if (!prepared) return false
-        val data = group(loader)?.bindings ?: return false
-        return data.isNotEmpty() && data.values.all { it != null }
-    }
-
-    private val owners = WeakHashMap<ClassLoader, Pair<Long, Group?>>()
-
-    /**
-     * ホストまたはモジュールプロセスでシンボルキャッシュを初期化する。
-     * プロバイダへの初回読込および変更通知時の読込は専用バックグラウンドスレッドへ逃がし、
-     * `com.android.phone` メインスレッドをブロックしない。
-     */
-    fun configure(context: Context) {
-        if (
-            context.packageName != DexKitConfig.MODULE_ID &&
-                context.packageName !in DexKitConfig.HOSTS
-        )
-            return
-        synchronized(waiting) {
-            if (configured) return
-            configured = true
-        }
-        val appContext = context.applicationContext ?: context
-        DexRuntimeCache.configure(appContext)
-        // 検証済みバージョンは従来の起動経路を維持しつつ準備し、未知バージョンは証明完了まで待機させる。
-        val initial = mutableListOf<Group>()
-        for ((pkg, versions) in DexKitConfig.KNOWN_VERSIONS) {
+        fun request() {
+            if (subscription !== this || binderWorker.isShutdown) return
+            main.removeCallbacks(retry)
             try {
-                val info = appContext.packageManager.getApplicationInfo(pkg, 0)
-                val version = appContext.packageManager.getPackageInfo(pkg, 0).longVersionCode
-                if (pkg == appContext.packageName && version in versions) reviewedHost = true
-                val bindings =
-                    if (version in versions) emptyMap()
-                    else DexKitConfig.CLASSES_BY_TARGET[pkg].orEmpty().associate { "C:$it" to null }
-                initial += Group(listOf(info.sourceDir) + info.splitSourceDirs.orEmpty(), bindings)
-            } catch (_: Exception) {
-                /* 任意の対象パッケージが未インストールの場合は無視する。 */
-            }
-        }
-        snapshot = Snapshot(snapshot.epoch + 1, initial)
-        val uri = Uri.parse("content://${DexKitConfig.MODULE_ID}.dexkit/ready")
-        val main = Handler(Looper.getMainLooper())
-
-        fun read(): Boolean =
-            try {
-                val result =
-                    DexRuntimeCache.callUnstable(
-                        appContext,
-                        uri,
-                        "bindings",
-                        appContext.packageName,
-                        null,
-                    )
-                if (
-                    result?.getInt("moduleVersion") != BuildConfig.VERSION_CODE ||
-                        !result.getBoolean("ready")
-                ) {
-                    false
-                } else {
-                    val bytes = result.getByteArray("snapshot") ?: return false
-                    val raw = GenerationStore.decode(bytes).bindings
-                    val packages = raw.keys.map { it.substringBefore('|') }.distinct()
-                    val groups = packages.map { pkg ->
-                        val values =
-                            raw.filterKeys { it.startsWith("$pkg|") }
-                                .mapKeys { it.key.substringAfter('|') }
-                        val paths =
-                            (0 until (values["paths.count"]?.toInt() ?: 0)).map {
-                                checkNotNull(values["paths.$it"])
-                            }
-                        Group(
-                            paths,
-                            values.filterKeys {
-                                it.startsWith("C:") || it.startsWith("M:") || it.startsWith("F:")
-                            },
-                        )
-                    }
-                    snapshot = Snapshot(snapshot.epoch + 1, groups)
-                    val actions =
-                        synchronized(waiting) {
-                            prepared = true
-                            waiting.toList().also { waiting.clear() }
+                binderWorker.execute {
+                    if (subscription !== this) return@execute
+                    val shouldRetry = BackgroundExecutors.recover({
+                        Log.w("GalaxyServicePanel", "探索結果を取得できませんでした", it)
+                        true
+                    }) {
+                        if (!registered) {
+                            context.contentResolver.registerContentObserver(uri, false, observer)
+                            registered = true
                         }
-                    actions.forEach { main.post(it) }
-                    true
-                }
-            } catch (_: Exception) {
-                false
-            }
-
-        val observer =
-            object : ContentObserver(main) {
-                override fun onChange(selfChange: Boolean) {
-                    val active = synchronized(waiting) { pendingObserver?.second === this }
-                    if (!active) return
-                    binderWorker.execute {
-                        val stillActive = synchronized(waiting) { pendingObserver?.second === this }
-                        if (stillActive && read()) detachObserver()
+                        read()
+                    }
+                    main.removeCallbacks(retry)
+                    if (shouldRetry && subscription === this) {
+                        main.postDelayed(retry, delayMillis)
+                        delayMillis = (delayMillis * 2).coerceAtMost(60_000L)
+                    } else {
+                        delayMillis = 1_000L
                     }
                 }
+            } catch (_: RejectedExecutionException) {
+                // 退避済みの世代では再投入しない。
             }
-        synchronized(waiting) { pendingObserver = appContext to observer }
-        runCatching { appContext.contentResolver.registerContentObserver(uri, false, observer) }
-        binderWorker.execute {
-            if (read()) detachObserver()
         }
+
+        /** 準備中と一時障害だけを再試行し、非対応の確定後は変更通知を待つ。 */
+        private fun read(): Boolean {
+            val result = DexRuntimeCache.callUnstable(context, uri, "bindings", context.packageName, null)
+                ?: return true
+            if (result.getInt("moduleVersion") != BuildConfig.VERSION_CODE) return true
+            val nonce = result.getLong("nonce", -1L)
+            if (nonce < 0) return true
+            if (delivered != null && delivered != nonce) {
+                snapshot = Snapshot(snapshot.epoch + 1, emptyList())
+                delivered = null
+            }
+            if (!result.getBoolean("ready")) {
+                val retryable = result.getBoolean("retry", true)
+                if (!retryable) Log.w("GalaxyServicePanel", "必須のシンボルを解決できませんでした")
+                return retryable
+            }
+            if (nonce == delivered) return false
+            val decoded = GenerationStore.decode(result.getByteArray("snapshot") ?: return true)
+            if (decoded.state != "ready") return true
+            val groups = DexKitConfig.TARGETS.map { pkg ->
+                val values = decoded.bindings.filterKeys { it.startsWith("$pkg|") }
+                    .mapKeys { it.key.substringAfter('|') }
+                val paths = DexRuntimeCache.list(values, "paths")
+                val bindings = values.filterKeys {
+                    it.startsWith("C:") || it.startsWith("M:") || it.startsWith("F:")
+                }
+                if (paths.isEmpty() || paths.any { it.isBlank() } || !DexKitConfig.resolved(pkg, bindings)) {
+                    return false
+                }
+                Group(paths, bindings)
+            }
+            if (subscription !== this || groups.isEmpty()) return false
+            snapshot = Snapshot(snapshot.epoch + 1, groups)
+            action(nonce)
+            delivered = nonce
+            return false
+        }
+
+        fun close() {
+            main.removeCallbacksAndMessages(null)
+            if (registered) runCatching { context.contentResolver.unregisterContentObserver(observer) }
+        }
+    }
+
+    fun provenTarget(loader: ClassLoader?): Boolean {
+        val data = group(loader)?.bindings ?: return false
+        return DexKitConfig.TARGETS.any { DexKitConfig.resolved(it, data) }
     }
 
     private fun group(loader: ClassLoader?): Group? {

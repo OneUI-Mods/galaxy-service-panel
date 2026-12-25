@@ -49,7 +49,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.round
 
-/* Settings, a synthetic preview, and component-by-component license pages. */
+/* 設定、サンプルデータのプレビュー、依存ライブラリのライセンスを表示する。 */
 class MainActivity : AppCompatActivity() {
     private var enabled: MaterialSwitch? = null
     private var status: MaterialTextView? = null
@@ -322,6 +322,12 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
+    override fun onDestroy() {
+        previewPanel?.dismissDialog()
+        previewPanel = null
+        super.onDestroy()
+    }
+
     override fun onSaveInstanceState(out: Bundle) {
         out.putInt("tab", tabs!!.getSelectedTabPosition())
         super.onSaveInstanceState(out)
@@ -433,7 +439,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         @JvmStatic
-        fun sample(): MutableList<String?>? {
+        fun sample(): List<String?> {
             return java.util.List.of<String?>(
                 "DEBUG INFO : sample",
                 "Slot 1",

@@ -2,12 +2,11 @@ package net.ryuya_dev.galaxyservicepanel
 
 import android.content.Context
 import android.util.Log
-import net.ryuya_dev.galaxyservicepanel.compat.DexSymbols
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** App-side API 102 handshake. Hook configuration and scope stay on their existing paths. */
+/** 設定アプリ側で API 102 のサービス接続だけを受け付ける。 */
 object FrameworkServiceConnection {
     private const val TAG = "OneUIModsBinder"
     private val registered = AtomicBoolean()
@@ -16,14 +15,12 @@ object FrameworkServiceConnection {
     }
 
     fun register(context: Context) {
-        DexSymbols.configure(context)
         if (!registered.compareAndSet(false, true)) return
         val applicationId = context.packageName
         XposedServiceHelper.registerListener(
             object : XposedServiceHelper.OnServiceListener {
                 override fun onServiceBind(service: XposedService) {
-                    // The listener can run inside Vector's provider.call. Return immediately;
-                    // remote metadata reads must not delay the daemon's delivery reply.
+                    // Vector の配信応答を遅らせないように、接続情報は別スレッドで取得する。
                     worker.execute {
                         try {
                             val api = service.apiVersion

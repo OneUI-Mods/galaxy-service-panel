@@ -15,6 +15,19 @@ internal object DexKitConfig {
             "com.sec.android.RilServiceModeApp" to
                 listOf("com.sec.android.RilServiceModeApp.ServiceModeApp")
         )
+
+    /** 表示層のフックに必要なクラスと全ライフサイクルメソッドを照合する。 */
+    fun resolved(pkg: String, bindings: Map<String, String?>): Boolean {
+        val classes = CLASSES_BY_TARGET[pkg] ?: return false
+        return classes.isNotEmpty() && classes.all { owner ->
+            !bindings["C:$owner"].isNullOrBlank() &&
+                !bindings["M:$owner#onCreate(android.os.Bundle)"].isNullOrBlank() &&
+                !bindings["M:$owner#onResume()"].isNullOrBlank() &&
+                !bindings["M:$owner#onPause()"].isNullOrBlank() &&
+                !bindings["M:$owner#onDestroy()"].isNullOrBlank()
+        } && bindings.values.none { it.isNullOrBlank() }
+    }
+
     const val MIN_SUPPORTED_SDK = 35
     val KNOWN_VERSIONS = mapOf("com.sec.android.RilServiceModeApp" to setOf(35L, 36L, 37L))
     val PROFILE_PACKAGES =

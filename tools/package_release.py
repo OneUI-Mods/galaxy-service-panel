@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and verify a signed release; private signing material never enters Git or output."""
+"""配布用の署名済みリリースを作成・検証し、署名情報を Git や出力に残さない。"""
 import argparse
 import hashlib
 import json
@@ -109,6 +109,9 @@ def main():
         run(
             tools / "apksigner",
             "sign",
+            "--v1-signing-enabled", "false",
+            "--v2-signing-enabled", "true",
+            "--v3-signing-enabled", "true",
             "--ks",
             signing / "release.keystore",
             "--ks-key-alias",

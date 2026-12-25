@@ -4,7 +4,7 @@ import java.util.ArrayList
 import java.util.List
 import kotlin.jvm.JvmStatic
 
-/* Counts only confirmed fatal exits; callers separately match process, PID and armed time. */
+/* 確認済みの異常終了だけを計上する。プロセス、PID、監視開始時刻は呼び出し側で照合する。 */
 object CrashWindow {
     const val WINDOW: Long = 120000
 

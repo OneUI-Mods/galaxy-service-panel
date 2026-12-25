@@ -68,58 +68,16 @@ class ExitEvidenceTest {
     }
 
     @Test
-    fun unrelatedTelephonyJavaCrashTraceIsExcludedWhileRelevantTraceCounts() {
-        val unrelatedTrace =
-            """
-            java.lang.NullPointerException: Attempt to invoke virtual method
-                at com.android.internal.telephony.RIL.processResponse(RIL.java:420)
-                at com.android.internal.telephony.ServiceStateTracker.handleMessage(ServiceStateTracker.java:812)
-            """.trimIndent()
-        assertFalse(
-            ExitEvidence(
-                pid = 42,
-                process = "com.android.phone",
-                timestamp = 2000,
-                reason = ExitEvidence.Reason.CRASH,
-                signal = 0,
-                importance = 100,
-                trace = unrelatedTrace,
-            ).countable(42, 1000, 3000, "com.android.phone")
-        )
-
-        val moduleTrace =
-            """
-            java.lang.IllegalStateException: Panel render failed
-                at net.ryuya_dev.galaxyservicepanel.PanelView.update(PanelView.kt:120)
-            """.trimIndent()
-        assertTrue(
-            ExitEvidence(
-                pid = 42,
-                process = "com.android.phone",
-                timestamp = 2000,
-                reason = ExitEvidence.Reason.CRASH,
-                signal = 0,
-                importance = 100,
-                trace = moduleTrace,
-            ).countable(42, 1000, 3000, "com.android.phone")
-        )
-
-        val serviceModeTrace =
-            """
-            java.lang.RuntimeException: Unable to start activity
-                at com.sec.android.RilServiceModeApp.ServiceModeApp.onCreate(ServiceModeApp.java:88)
-            """.trimIndent()
-        assertTrue(
-            ExitEvidence(
-                pid = 42,
-                process = "com.android.phone",
-                timestamp = 2000,
-                reason = ExitEvidence.Reason.CRASH,
-                signal = 0,
-                importance = 100,
-                trace = serviceModeTrace,
-            ).countable(42, 1000, 3000, "com.android.phone")
-        )
+    fun javaCrashUsesForegroundAndIntervalEvenWithMissingOrStaleAnrTrace() {
+        val evidence = ExitEvidence(42, "com.android.phone", 2000, ExitEvidence.Reason.CRASH, 0, 100)
+        for (trace in listOf(null, "", "ANR in com.android.phone", "at com.android.internal.telephony.RIL",
+                "ANR in RilServiceModeApp\n at net.ryuya_dev.galaxyservicepanel.PanelView.update")) {
+            val foreground = evidence.copy(trace = trace)
+            assertTrue(foreground.countable(42, 1000, 3000))
+            assertFalse(foreground.copy(importance = 300).countable(42, 1000, 3000))
+            assertFalse(foreground.countable(42, 2001, 3000))
+            assertFalse(foreground.countable(43, 1000, 3000))
+        }
     }
 
     @Test

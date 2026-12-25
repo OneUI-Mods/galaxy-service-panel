@@ -146,4 +146,16 @@ class HookLifecycleHandoffTest {
         assertTrue(handOff())
         assertEquals(1, cancellations)
     }
+
+    @Test
+    fun reloadBeforeApplicationAttachKeepsBootstrapAlive() {
+        gate.track()
+        lifecycle.awaitingAttach()
+        assertFalse(handOff())
+        assertFalse(gate.isRetired)
+        assertNull(saved)
+        val target = lifecycle.begin(context, loader, processName)
+        assertTrue(handOff())
+        assertSame(target, saved)
+    }
 }

@@ -1,125 +1,93 @@
 package net.ryuya_dev.galaxyservicepanel
 
-import java.util.ArrayList
-import java.util.List
-import java.util.Objects
 import java.util.regex.Pattern
-import kotlin.jvm.JvmRecord
-import kotlin.jvm.JvmStatic
 
-/* Presentation metadata only. Every visible item retains its exact native row and index. */
+/** 表示用に解析しても、元の行番号と原文はそのまま保持する。 */
 object DiagnosticDocument {
-    private val MENU: Pattern? = Pattern.compile("^\\s*\\[([0-9]{1,2})]\\s*(.+)$")
-    private val METRIC: Pattern? =
-        Pattern.compile(
-            "(?i)(?<![A-Za-z0-9_])((?:LTE[ -])?RRC|(?:NR[ -])?RSRP|RSRQ|SINR|SNR|BAND|BW|Earfcn|PCI)\\s*:"
-        )
+    private val MENU = Pattern.compile("^\\s*\\[([0-9]{1,2})]\\s*(.+)$")
+    private val METRIC = Pattern.compile(
+        "(?i)(?<![A-Za-z0-9_])((?:LTE[ -])?RRC|(?:NR[ -])?RSRP|RSRQ|SINR|SNR|BAND|BW|Earfcn|PCI)\\s*:"
+    )
+    private val SLOT = Regex("(?i)Slot\\s+[0-9]+")
 
-    @JvmStatic
-    fun parse(nativeRows: MutableList<String?>): MutableList<DiagnosticDocument.Row?>? {
-        val result = ArrayList<DiagnosticDocument.Row?>()
-        var section = DiagnosticDocument.Section.CONNECTION
-        val selection =
-            nativeRows
-                .stream()
-                .filter { obj: Any? -> Objects.nonNull(obj) }
-                .anyMatch { s: String? -> TextCompatibility.strip(s!!) == "BASIC INFORMATION" }
-        for (i in nativeRows.indices) {
-            val raw = nativeRows.get(i)
-            if (raw == null || TextCompatibility.isBlank(raw)) continue
-            val text = TextCompatibility.strip(raw)
-            val upper = text.uppercase()
-            if (selection) section = DiagnosticDocument.Section.SELECTION
-            else if (upper.startsWith("LTE RRC") || upper.startsWith("LTE INFORMATION"))
-                section = DiagnosticDocument.Section.LTE
-            else if (upper.startsWith("NR-") || upper.startsWith("NR_") || upper.startsWith("NR "))
-                section = DiagnosticDocument.Section.NR
-            val menu = DiagnosticDocument.MENU!!.matcher(text)
-            val key: String? = if (menu.matches()) menu.group(1) else ""
-            result.add(
-                DiagnosticDocument.Row(
-                    i,
-                    raw,
-                    if (key!!.isEmpty()) text else menu.group(2),
-                    key,
-                    section,
-                    if (key!!.isEmpty()) DiagnosticDocument.values(text)
-                    else java.util.List.of<DiagnosticDocument.Value?>(),
-                )
-            )
+    fun parse(nativeRows: List<String?>): List<Row> {
+        val selection = nativeRows.any { it != null && TextCompatibility.strip(it) == "BASIC INFORMATION" }
+        var section = Section.CONNECTION
+        return buildList {
+            for ((index, raw) in nativeRows.withIndex()) {
+                if (raw == null || TextCompatibility.isBlank(raw)) continue
+                val text = TextCompatibility.strip(raw)
+                val upper = text.uppercase()
+                section = when {
+                    selection -> Section.SELECTION
+                    upper.startsWith("LTE RRC") || upper.startsWith("LTE INFORMATION") -> Section.LTE
+                    upper.startsWith("NR-") || upper.startsWith("NR_") || upper.startsWith("NR ") -> Section.NR
+                    else -> section
+                }
+                val menu = MENU.matcher(text)
+                if (menu.matches()) {
+                    add(Row(index, raw, menu.group(2)!!, menu.group(1)!!, section, emptyList()))
+                } else {
+                    add(Row(index, raw, text, "", section, values(text)))
+                }
+            }
         }
-        return List.copyOf<DiagnosticDocument.Row?>(result)
     }
 
-    @JvmStatic
-    fun values(raw: String): MutableList<DiagnosticDocument.Value?>? {
-        val matcher = DiagnosticDocument.METRIC!!.matcher(raw)
-        val matches = ArrayList<IntArray?>()
-        while (matcher.find()) matches.add(intArrayOf(matcher.start(), matcher.end()))
-        // Only split repeated, recognized metrics. Unknown syntax is kept as one complete value.
-        if (matches.size >= 2) {
-            val result = ArrayList<DiagnosticDocument.Value?>()
-            for (i in matches.indices) {
-                val start: Int = if (i == 0) 0 else matches!!.get(i)!![0]
-                val end: Int = matches!!.get(i)!![1]
-                val next: Int = if (i + 1 < matches.size) matches!!.get(i + 1)!![0] else raw.length
-                result.add(
-                    DiagnosticDocument.Value(
-                        TextCompatibility.strip(raw.substring(start, end - 1)),
-                        TextCompatibility.strip(raw.substring(end, next)),
-                    )
-                )
+    fun values(raw: String): List<Value> {
+        val matcher = METRIC.matcher(raw)
+        // 既知の項目が複数並ぶ場合だけ分割し、未知の書式は一つの値として残す。
+        if (matcher.find()) {
+            var start = 0
+            var end = matcher.end()
+            if (matcher.find()) {
+                return buildList {
+                    do {
+                        add(metric(raw, start, end, matcher.start()))
+                        start = matcher.start()
+                        end = matcher.end()
+                    } while (matcher.find())
+                    add(metric(raw, start, end, raw.length))
+                }
             }
-            return List.copyOf<DiagnosticDocument.Value?>(result)
         }
         val colon = raw.indexOf(':')
-        if (colon > 0 && colon < raw.length - 1)
-            return List.of<DiagnosticDocument.Value?>(
-                DiagnosticDocument.Value(
-                    TextCompatibility.strip(raw.substring(0, colon)),
-                    TextCompatibility.strip(raw.substring(colon + 1)),
-                )
-            )
-        return java.util.List.of<DiagnosticDocument.Value?>()
+        return if (colon > 0 && colon < raw.lastIndex) listOf(metric(raw, 0, colon + 1, raw.length))
+        else emptyList()
     }
 
-    @JvmStatic
-    fun summary(rows: MutableList<DiagnosticDocument.Row?>): String? {
-        var slot: String = ""
-        var technology: String = ""
+    private fun metric(raw: String, start: Int, end: Int, next: Int) = Value(
+        TextCompatibility.strip(raw.substring(start, end - 1)),
+        TextCompatibility.strip(raw.substring(end, next)),
+    )
+
+    fun summary(rows: List<Row>): String {
+        var slot = ""
+        var technology = ""
         for (row in rows) {
-            val text = row!!.text
-            if (text!!.matches("(?i)Slot\\s+[0-9]+".toRegex())) slot = text
-            if (text!!.startsWith("Serving PLMN") && text!!.contains("-"))
-                technology = TextCompatibility.strip(text!!.substring(text!!.lastIndexOf('-') + 1))
+            val text = row.text
+            if (SLOT.matches(text)) slot = text
+            if (text.startsWith("Serving PLMN") && '-' in text) {
+                technology = TextCompatibility.strip(text.substringAfterLast('-'))
+            }
         }
         return if (slot.isEmpty()) technology
-        else if (technology.isEmpty()) slot else slot + " · " + technology
+        else if (technology.isEmpty()) slot else "$slot · $technology"
     }
 
-    enum class Section {
-        SELECTION,
-        CONNECTION,
-        LTE,
-        NR,
-        DETAILS,
+    enum class Section { SELECTION, CONNECTION, LTE, NR, DETAILS }
+
+    data class Value(val label: String, val text: String) {
+        /** 診断値の区切り記号だけを表示から除き、コピーする原文は保持する。 */
+        val displayText: String get() = text.trimEnd().removeSuffix(",")
     }
 
-    @JvmRecord
-    data class Value(val label: String?, val text: String?) {
-        override fun toString(): String = "Value[label=$label, text=$text]"
-    }
-
-    @JvmRecord
     data class Row(
         val sourceIndex: Int,
-        val raw: String?,
-        val text: String?,
-        val menuKey: String?,
-        val section: DiagnosticDocument.Section?,
-        val values: MutableList<DiagnosticDocument.Value?>?,
-    ) {
-        override fun toString(): String =
-            "Row[sourceIndex=$sourceIndex, raw=$raw, text=$text, menuKey=$menuKey, section=$section, values=$values]"
-    }
+        val raw: String,
+        val text: String,
+        val menuKey: String,
+        val section: Section,
+        val values: List<Value>,
+    )
 }

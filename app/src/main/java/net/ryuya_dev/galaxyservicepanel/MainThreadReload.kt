@@ -6,7 +6,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Invoke teardown on the owner thread, or decline before teardown starts. */
+/** 所有スレッドで終了処理を実行する。実行できない場合は開始前に断る。 */
 internal object MainThreadReload {
     fun run(main: Handler, retire: () -> Boolean): Boolean {
         if (Looper.myLooper() === main.looper) return retire()
@@ -34,7 +34,7 @@ internal object MainThreadReload {
             }
             if (!completed) {
                 if (state.compareAndSet(WAITING, CANCELLED)) return false
-                // Once teardown starts, reporting cancellation would leave the old code disabled.
+                // 終了処理の開始後に取り消すと旧世代が無効のまま残るため、完了を待つ。
                 while (complete.count != 0L) {
                     try {
                         complete.await()

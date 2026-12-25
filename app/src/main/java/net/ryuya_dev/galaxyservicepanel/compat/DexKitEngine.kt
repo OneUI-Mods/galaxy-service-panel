@@ -8,8 +8,10 @@ import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.result.ClassData
 import org.luckypray.dexkit.result.MethodData
 
-/** Semantic anchors plus shape and uniqueness; never select the first ambiguous result. */
+/** 意味のある文字列と型の一致を確認し、候補が一意の場合だけ採用する。 */
 object DexKitEngine {
+    private val SHORT_NAME = Regex("[a-zA-Z]\\d+")
+
     fun explore(apk: File, profile: JSONObject): Map<String, String?> {
         DexKitNative.load()
         val exactApk =
@@ -52,9 +54,9 @@ object DexKitEngine {
                 output["C:$original"] = found?.name
             }
             if (!exact) {
-                // Descriptive, non-obfuscated classes can lack strings (especially interfaces).
-                // Retain their exact name only with at least two independently matching named
-                // method contracts. A name alone, or an obfuscated one, is never evidence.
+                // インターフェースなどで特徴的な文字列がない場合は、
+                // 難読化されていない名前に加えて、独立した二つ以上の
+                // メソッドの型と名前が一致する場合に限って採用する。
                 repeat(3) {
                     fun mappedType(type: String): String =
                         if (type.endsWith("[]")) mappedType(type.removeSuffix("[]")) + "[]"
@@ -91,8 +93,8 @@ object DexKitEngine {
                         }
                     }
                 }
-                // Inner state classes often have no strings. Resolve them only through an
-                // already proven owner and an independently stable superclass relationship.
+                // 文字列がない内部クラスは、検証済みの所有者と
+                // 安定した親クラスの両方が一致する場合だけ解決する。
                 repeat(3) {
                     for (i in 0 until seeds.length()) {
                         val seed = seeds.getJSONObject(i)
@@ -259,7 +261,7 @@ object DexKitEngine {
     }
 
     private fun stableName(name: String): Boolean =
-        name.length >= 4 && name.any { it.isLowerCase() } && !name.matches(Regex("[a-zA-Z]\\d+"))
+        name.length >= 4 && name.any { it.isLowerCase() } && !SHORT_NAME.matches(name)
 
     fun opcodeHash(method: MethodData): String =
         if (method.opCodes.size < 8) ""
