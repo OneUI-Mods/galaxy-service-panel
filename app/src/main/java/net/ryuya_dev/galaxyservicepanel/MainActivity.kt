@@ -261,27 +261,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun language() {
+        // 10 ロケールに対応したアプリ内言語ピッカーを表示する
+        val tags = arrayOf("", "ja", "en", "ko", "zh-CN", "zh-TW", "ru", "pt-BR", "id", "tr", "es")
+        val names = arrayOf(
+            getString(R.string.system_language),
+            "日本語",
+            "English",
+            "한국어",
+            "简体中文",
+            "繁體中文",
+            "Русский",
+            "Português (Brasil)",
+            "Bahasa Indonesia",
+            "Türkçe",
+            "Español",
+        )
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.language)
             .setItems(
-                arrayOf(
-                    getString(R.string.system_language),
-                    "日本語",
-                    "English",
-                    "简体中文",
-                    "한국어",
-                ),
+                names,
                 android.content.DialogInterface.OnClickListener {
                     dialog: DialogInterface?,
                     which: Int ->
-                    val tag =
-                        when (which) {
-                            1 -> "ja"
-                            2 -> "en"
-                            3 -> "zh-CN"
-                            4 -> "ko"
-                            else -> ""
-                        }
+                    val tag = tags.getOrElse(which) { "" }
                     getSystemService<LocaleManager?>(LocaleManager::class.java)
                         ?.setApplicationLocales(LocaleList.forLanguageTags(tag))
                 },
