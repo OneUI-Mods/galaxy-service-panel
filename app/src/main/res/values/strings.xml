@@ -13,6 +13,8 @@
   <string name="legal_reference_only">API reference only · not bundled</string>
   <string name="legal_distribution_notices">Distribution notices</string>
   <string name="app_name">Galaxy Service Panel</string>
+  <string name="language">Language</string>
+  <string name="system_language">System default</string>
   <string name="module_description">A readable layout for Samsung Service Mode. Requires Vector API 102.</string>
   <string name="display_tab">Display</string>
   <string name="preview_tab">Preview</string>

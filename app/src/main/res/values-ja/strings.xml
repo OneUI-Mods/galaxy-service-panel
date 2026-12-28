@@ -12,6 +12,8 @@
   <string name="legal_reference_only">API参照のみ · APKへの同梱なし</string>
   <string name="legal_distribution_notices">配布物の著作権表示</string>
   <string name="app_name">Galaxy Service Panel</string>
+  <string name="language">言語</string>
+  <string name="system_language">システム言語</string>
   <string name="module_description">Samsung Service Modeの表示を整えます。Vector API 102が必要です。</string>
   <string name="display_tab">表示</string>
   <string name="preview_tab">プレビュー</string>

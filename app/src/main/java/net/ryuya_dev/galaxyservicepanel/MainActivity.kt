@@ -82,7 +82,7 @@ class MainActivity : AppCompatActivity() {
         toolbar.setTitle(R.string.app_name)
         toolbar
             .getMenu()
-            .add("Language / 言語")
+            .add(getString(R.string.language))
             .setOnMenuItemClickListener(
                 OnMenuItemClickListener { item: MenuItem? ->
                     language()
@@ -262,13 +262,26 @@ class MainActivity : AppCompatActivity() {
 
     private fun language() {
         MaterialAlertDialogBuilder(this)
-            .setTitle("Language / 言語")
+            .setTitle(R.string.language)
             .setItems(
-                arrayOf<String>("System / システム", "日本語", "English"),
+                arrayOf(
+                    getString(R.string.system_language),
+                    "日本語",
+                    "English",
+                    "简体中文",
+                    "한국어",
+                ),
                 android.content.DialogInterface.OnClickListener {
                     dialog: DialogInterface?,
                     which: Int ->
-                    val tag: String? = if (which == 1) "ja" else if (which == 2) "en" else ""
+                    val tag =
+                        when (which) {
+                            1 -> "ja"
+                            2 -> "en"
+                            3 -> "zh-CN"
+                            4 -> "ko"
+                            else -> ""
+                        }
                     getSystemService<LocaleManager?>(LocaleManager::class.java)
                         ?.setApplicationLocales(LocaleList.forLanguageTags(tag))
                 },
