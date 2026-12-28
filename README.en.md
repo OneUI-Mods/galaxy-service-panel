@@ -1,6 +1,6 @@
 # Galaxy Service Panel
 
-[日本語](README.md) · [English](README.en.md)
+[日本語](README.md) · [**English**](README.en.md) · [한국어](docs/README.ko.md) · [简体中文](docs/README.zh-CN.md) · [繁體中文](docs/README.zh-TW.md) · [Русский](docs/README.ru.md) · [Português (Brasil)](docs/README.pt-BR.md) · [Bahasa Indonesia](docs/README.id.md) · [Türkçe](docs/README.tr.md) · [Español](docs/README.es.md)
 
 Galaxy Service Panel is a Vector module that makes Samsung Service Mode easier to read. To open Service Mode, enter `*#0011#` on the Samsung Phone keypad.
 
@@ -32,11 +32,19 @@ The module preserves non-breaking spaces and similar characters so that rows sta
 
 ## Appearance and settings
 
-Galaxy Service Panel’s settings support Material 3 light and dark themes and are available in Japanese and English.
+Galaxy Service Panel’s settings support Material 3 light and dark themes and all 10 supported languages. You can switch languages at any time from the **Language** menu in the toolbar.
 
 - **Display** — Turn formatting on or off and set the text size (12–20 sp). On supported devices, you can toggle dynamic colors (Material You) to match your wallpaper. The app uses the default blue theme when dynamic colors are off or unavailable.
 - **Preview** — Check the layout with sample data.
 - **About** — Check module status or open **Open-source licenses**. The library list and license text share a full-screen interface where you can search for libraries and copy license text.
+
+## Supported languages
+
+The app supports all 10 languages below:
+
+- 日本語 / English / 한국어 / 简体中文 / 繁體中文 / Русский / Português (Brasil) / Bahasa Indonesia / Türkçe / Español
+
+You can switch languages via the **in-app language picker** in the toolbar menu (all 10 languages + System language) as well as Android 13+ **Settings → Apps → App languages** (`android:localeConfig`).
 
 ## First unlock after boot
 
@@ -44,11 +52,11 @@ Initialization that depends on settings or cached discovery results waits for th
 
 ## Crash protection
 
-Formatting errors restore the stock layout. Crash protection (`PhoneGuard`) automatically disables formatting after **three crashes within two minutes** while the formatted screen is visible. It excludes unrelated background ANRs (application not responding), manual reloads, and exits with unknown causes.
+Formatting errors restore the stock layout. Shared crash protection (`PhoneGuard`, powered by `xposed-runtime-kit`) automatically disables formatting after **three crashes within two minutes** while the formatted screen is visible. It excludes unrelated background ANRs (application not responding), manual reloads, and exits with unknown causes.
 
 Protection resets automatically when the module version, target app version, or OS build fingerprint (`Build.FINGERPRINT`) changes. To resume formatting manually, select **Clear protection and enable** on the **About** tab.
 
-To keep the main thread responsive, `PhoneGuard` runs disk writes and state checks on a dedicated background thread.
+To keep the main thread responsive, `PhoneGuard` runs disk writes and state checks on a dedicated background thread. The module also uses the shared `InlineDeoptimizer` to avoid missed hooks caused by ART method inlining.
 
 ## Compatibility after updates
 
@@ -62,7 +70,7 @@ The module changes only the display. Modem settings, frequencies, SIM settings, 
 
 ## Release APK optimizations
 
-The release build uses R8 to shrink DEX code and resources. It includes only `arm64-v8a` native libraries and Japanese (`ja`) and English (`en`) language resources. These optimizations reduce APK size and the amount of memory occupied by resident DEX code in the phone process.
+The release build uses R8 to shrink DEX code and resources. It includes only `arm64-v8a` native libraries and language resources for the 10 supported locales. These optimizations reduce APK size and the amount of memory occupied by resident DEX code in the phone process.
 
 ## Development and licenses
 
