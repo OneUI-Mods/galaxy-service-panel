@@ -79,3 +79,9 @@ R8 で DEX とリソースを縮小し、同梱するネイティブライブラ
 本体のライセンスは [LICENSE](LICENSE)、依存ライブラリの表記はアプリ内または同梱の第三者ライセンスを参照してください。Samsung の公式アプリではありません。
 
 [OneUI Mods のアプリ一覧](https://github.com/OneUI-Mods)
+
+## 開発を応援する
+
+このプロジェクトが役に立ったら、[GitHub Sponsors](https://github.com/sponsors/ryuya0124) で開発を応援していただけるとうれしいです。
+
+[![開発を応援する](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)

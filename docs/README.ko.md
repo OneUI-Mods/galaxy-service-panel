@@ -79,3 +79,9 @@ R8로 DEX와 리소스를 축소하고 네이티브 라이브러리는 `arm64-v8
 모듈 본체 라이선스는 [LICENSE](../LICENSE), 의존성 라이선스는 앱 내 또는 동봉된 제3자 고지를 참고하세요. Samsung 공식 앱이 아닙니다.
 
 [OneUI Mods 앱 목록](https://github.com/OneUI-Mods)
+
+## 개발 후원하기
+
+이 프로젝트가 도움이 되었다면 [GitHub Sponsors](https://github.com/sponsors/ryuya0124)를 통해 개발을 후원해 주세요.
+
+[![개발 후원하기](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)

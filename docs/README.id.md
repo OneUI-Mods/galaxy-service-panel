@@ -79,3 +79,9 @@ Lihat [panduan pengembang (Jepang)](development.md) dan [lingkungan build](build
 Lihat [LICENSE](../LICENSE) untuk lisensi modul dan pemberitahuan pihak ketiga di dalam aplikasi atau bundel untuk dependensi. Ini bukan aplikasi resmi Samsung.
 
 [Katalog aplikasi OneUI Mods](https://github.com/OneUI-Mods)
+
+## Dukung pengembangan
+
+Jika proyek ini bermanfaat bagi Anda, Anda bisa mendukung pengembangannya melalui [GitHub Sponsors](https://github.com/sponsors/ryuya0124).
+
+[![Dukung pengembangan](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)

@@ -79,3 +79,9 @@ See the [developer guide (Japanese)](docs/development.md) and [build environment
 See [LICENSE](LICENSE) for the module license and the in-app or bundled third-party notices for dependencies. This is not an official Samsung app.
 
 [OneUI Mods app catalog](https://github.com/OneUI-Mods)
+
+## Support development
+
+If this project helps you, consider supporting my work on [GitHub Sponsors](https://github.com/sponsors/ryuya0124).
+
+[![Support development](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)
